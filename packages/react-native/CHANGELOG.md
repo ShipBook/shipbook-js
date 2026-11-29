@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.1
+- Render errors are now recorded. On React Native 0.78 and later (React 19), an error thrown while rendering went straight to React Native's exception manager and crashed a release build without a Shipbook exception. Shipbook now records it: fatal when nothing caught it, non-fatal when an error boundary did, with the component stack added to the stack trace.
+- Unhandled promise rejections are now recorded in release builds too. React Native tracks them only in debug builds; on Hermes, Shipbook now turns tracking on in release builds and records each rejection as a non-fatal exception. With JSC, release-build rejections are still not recorded.
+- Errors still reach React Native after Shipbook records them, so LogBox in debug and the crash in release behave as before.
+
 ## 2.0.0
 - Upgrade to get an SDK that follows the Shipbook server: it stops sending when the server refuses your app or is busy, and calling `Shipbook.start` again costs nothing.
 - The SDK obeys the server. If the server refuses the app (an unknown app ID, or traffic far past fair use), the SDK pauses: it sends nothing and drops new logs until the pause ends, at most 30 days and across restarts. If the server or a proxy answers busy (429 or 503), it waits (the `Retry-After` time, 5 minutes without one, at most an hour) and sends the saved logs afterwards. With inner logging on, the SDK prints `paused until …` or `backing off until …`.
