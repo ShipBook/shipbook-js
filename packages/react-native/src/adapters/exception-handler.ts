@@ -21,6 +21,10 @@ interface HermesInternal {
   }): void;
 }
 
+const exceptionsManagerModule = require('react-native/Libraries/Core/ExceptionsManager') as { default?: ExceptionsManager };
+// RN <= 0.76 exports it as module.exports, newer versions as the default export
+const exceptionsManager = exceptionsManagerModule.default ?? (exceptionsManagerModule as ExceptionsManager);
+
 /**
  * React Native exception handler adapter
  */
@@ -28,7 +32,6 @@ class ReactNativeExceptionHandler implements IExceptionHandler {
   private active = false;
   private callback?: ExceptionCallback;
   private originalGlobalHandler?: GlobalHandler;
-  private exceptionsManager?: ExceptionsManager;
   private originalHandleException?: ExceptionsManager['handleException'];
   // RN's own global handler forwards to handleException, which must not report the same error twice
   private inGlobalHandler = false;
@@ -75,14 +78,11 @@ class ReactNativeExceptionHandler implements IExceptionHandler {
     });
 
     // RN >= 0.78 sends uncaught render errors here without passing through ErrorUtils
-    const exceptionsManagerModule = require('react-native/Libraries/Core/ExceptionsManager') as { default?: ExceptionsManager };
-    const exceptionsManager = exceptionsManagerModule.default ?? (exceptionsManagerModule as ExceptionsManager);
     const originalHandleException = exceptionsManager.handleException;
-    this.exceptionsManager = exceptionsManager;
     this.originalHandleException = originalHandleException;
     exceptionsManager.handleException = (error, isFatal) => {
       if (!this.inGlobalHandler) this.report(error, isFatal, 'Exception');
-      originalHandleException.call(exceptionsManager, error, isFatal);
+      originalHandleException(error, isFatal);
     };
 
     // RN tracks rejections only in dev, where they already reach handleException
@@ -105,14 +105,13 @@ class ReactNativeExceptionHandler implements IExceptionHandler {
     if (this.originalGlobalHandler) {
       ErrorUtils.setGlobalHandler(this.originalGlobalHandler);
     }
-    if (this.exceptionsManager && this.originalHandleException) {
-      this.exceptionsManager.handleException = this.originalHandleException;
+    if (this.originalHandleException) {
+      exceptionsManager.handleException = this.originalHandleException;
     }
 
     this.active = false;
     this.callback = undefined;
     this.originalGlobalHandler = undefined;
-    this.exceptionsManager = undefined;
     this.originalHandleException = undefined;
   }
 
