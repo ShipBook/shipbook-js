@@ -94,7 +94,7 @@ stop();
 const logs = await Shipbook.measure('load.logs', () => api.getLogs());
 ```
 
-A name is cut at 64 characters and a string value at 128. Attribute values are strings, numbers or booleans. Don't put personal data in them.
+A name is cut at 64 characters and a string value at 128. An attribute is a string, a number or a boolean under a key of up to 64 characters; anything else is dropped. Don't put personal data in them.
 
 ### Automatic capture
 

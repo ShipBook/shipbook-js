@@ -123,7 +123,7 @@ export default class Shipbook {
    * Log an event of your own: something the user did or that happened in the app
    *
    * @param name The event name (up to 64 characters)
-   * @param attributes Up to 20 facts about it; strings are cut at 128 characters
+   * @param attributes Up to 20 facts about it, under keys of up to 64 characters; strings are cut at 128 characters
    * @param value A number to sum over the events, such as a price
    */
   static event(name: string, attributes?: Attributes, value?: number): void {
@@ -134,7 +134,7 @@ export default class Shipbook {
    * Start timing something; call the returned function when it ends to log how long it took
    *
    * @param name The name of what is timed (up to 64 characters)
-   * @param attributes Up to 20 facts about it; strings are cut at 128 characters
+   * @param attributes Up to 20 facts about it, under keys of up to 64 characters; strings are cut at 128 characters
    * @returns A function that stops the clock and logs the time event
    */
   static time(name: string, attributes?: Attributes): () => void {

@@ -71,6 +71,12 @@ describe('own events', () => {
       expect(new CustomEvent('event', mixed).attributes).toEqual(many(20));
     });
 
+    test('an attribute under a key of more than 64 characters is dropped and takes no place among the 20', () => {
+      const attributes = { ['k'.repeat(64)]: 'kept', ['k'.repeat(65)]: 'dropped', ...many(19) };
+
+      expect(new CustomEvent('event', attributes).attributes).toEqual({ ['k'.repeat(64)]: 'kept', ...many(19) });
+    });
+
     test('the attributes passed in are not changed', () => {
       const attributes = { long: 'v'.repeat(200) };
 
