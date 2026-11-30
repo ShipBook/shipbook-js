@@ -158,6 +158,7 @@ class SessionManager {
       isPaused: () => this.dropsLogs(),
       isBlocked: () => this.isBlocked(),
       isChosen: () => !!this.config.monitoring?.chosen,
+      isLoggingIn: () => this.isInLoginRequest,
       sendRequest: (url, body, method) =>
         connectionClient.request(url, body, method as HttpMethod)
     });
@@ -206,7 +207,10 @@ class SessionManager {
     }
     this.readConfig(config ?? defaultConfig);
 
-    return this.innerLogin();
+    const sessionUrl = this.innerLogin();
+    // Once the login request is out, so the first events wait for its token.
+    this.subscribeEvents();
+    return sessionUrl;
   }
 
   async innerLogin(): Promise<string | undefined> {
@@ -315,7 +319,6 @@ class SessionManager {
       this.startExceptionHandler();
     }
     logManager.config(config);
-    this.subscribeEvents();
   }
 
   private startExceptionHandler(): void {
@@ -326,7 +329,7 @@ class SessionManager {
     });
   }
 
-  // Subscribed once, after the appenders exist; pushEvent decides per event, so a new answer applies at once.
+  // Subscribed once; pushEvent decides per event, so a new answer applies at once.
   private subscribeEvents(): void {
     if (this.eventsUnsubscribe) return;
 

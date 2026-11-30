@@ -691,12 +691,14 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
     .filter(([url]) => String(url).endsWith('sessions/uploadSavedData'))
     .flatMap(([, init]) => JSON.parse(init!.body as string) as { logs: Row[] }[])
     .flatMap(session => session.logs);
-  const startWith = async (cached: ConfigResponse | undefined, fromServer = cached) => {
-    if (cached) await storage.setObj('config', cached);
-    answer = fromServer;
+  // saved: the config of the last start, if any; answered: what this start's login gets, nothing when it is refused.
+  const start = async (saved: ConfigResponse | undefined, answered: ConfigResponse | undefined) => {
+    if (saved) await storage.setObj('config', saved);
+    answer = answered;
     await Shipbook.start('app1', 'key1');
     await settle();
   };
+  const startWith = (config: ConfigResponse) => start(config, config);
   const everyKind = async () => {
     Shipbook.screen('Home');
     Shipbook.event('purchase');
@@ -810,6 +812,38 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
       expect(uploadedRows().map(label)).toEqual(['screenEvent:Home']);
     });
 
+    test('an event captured while the login is out waits for its token, so it is uploaded in its session and not as one of its own', async () => {
+      const config = cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN });
+      await storage.setObj('config', config);
+      let answerLogin!: (response: Response) => void;
+      fetchSpy.mockImplementationOnce(() => new Promise<Response>(resolve => { answerLogin = resolve; }));
+      const started = Shipbook.start('app1', 'key1');
+      await settle();
+
+      Shipbook.screen('Entry');
+      await settle();
+      expect(storage.arrays.get('session_data')).toBeUndefined();
+
+      answerLogin(new Response(JSON.stringify({ token: 'token', sessionUrl: 'url', config })));
+      await started;
+      await settle();
+
+      const sessions = fetchSpy.mock.calls
+        .filter(([url]) => String(url).endsWith('sessions/uploadSavedData'))
+        .flatMap(([, init]) => JSON.parse(init!.body as string) as { token?: string; login?: object; logs: Row[] }[]);
+      expect(sessions.map(session => ({ ...session, logs: session.logs.map(label) }))).toEqual([{ token: 'token', logs: ['screenEvent:Entry'] }]);
+    });
+
+    test('after a login that got no answer, a chosen device still saves its events, with its login', async () => {
+      await start(cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN }), undefined);
+
+      Shipbook.screen('Home');
+      await settle();
+
+      const saved = (storage.arrays.get('session_data') ?? []) as { type: string; data: Row }[];
+      expect(saved.map(item => item.type)).toEqual(['login', 'screenEvent']);
+    });
+
     test('on a first start, the events from before the answer are sent once it chooses the device', async () => {
       quietConsole();
       let answerLogin!: (response: Response) => void;
@@ -867,7 +901,7 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
   describe('the answer', () => {
     test('before any answer every kind is captured and the device counts as not chosen', async () => {
       quietConsole();
-      await startWith(undefined);
+      await start(undefined, undefined);
 
       await everyKind();
       expect(storedRows()).toEqual([]);
@@ -879,7 +913,7 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
     });
 
     test('a config saved before the switches behaves as before: every kind is captured', async () => {
-      await startWith(cloud('Verbose'), undefined);
+      await start(cloud('Verbose'), undefined);
 
       await everyKind();
 
@@ -887,7 +921,7 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
     });
 
     test('a config saved before the switches with eventLoggingDisabled stops automatic capture and still sends the app\'s own calls', async () => {
-      await startWith(cloud('Verbose', { eventLoggingDisabled: true }), undefined);
+      await start(cloud('Verbose', { eventLoggingDisabled: true }), undefined);
 
       await everyKind();
 
@@ -896,7 +930,7 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
 
     test('is applied when it arrives and kept with the saved config', async () => {
       const fromServer = cloud('Verbose', { events: { ...ALL_ON, custom: 'closed' }, monitoring: { chosen: false, rate: 0.5 } });
-      await startWith(cloud('Verbose', { events: ALL_ON }), fromServer);
+      await start(cloud('Verbose', { events: ALL_ON }), fromServer);
 
       Shipbook.event('purchase');
       Shipbook.screen('Home');
@@ -907,7 +941,7 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
     });
 
     test('the saved answer is used by a start that gets no answer', async () => {
-      await startWith(cloud('Verbose', { events: ALL_CLOSED, monitoring: CHOSEN }), undefined);
+      await start(cloud('Verbose', { events: ALL_CLOSED, monitoring: CHOSEN }), undefined);
 
       Shipbook.screen('Home');
       await settle();

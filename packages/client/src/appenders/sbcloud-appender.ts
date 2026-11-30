@@ -52,6 +52,7 @@ export interface SBCloudAppenderDeps {
   isPaused: () => boolean;
   isBlocked: () => boolean;
   isChosen: () => boolean;
+  isLoggingIn: () => boolean;
   sendRequest: (url: string, body: object, method: string) => Promise<Response>;
 }
 
@@ -122,12 +123,7 @@ export default class SBCloudAppender implements BaseAppender {
 
   private async connected(): Promise<void> {
     InnerLog.i('Connected!');
-    const events = this.flushQueue.filter(log => log.type !== LogType.Message);
-    // On a first start the answer that chooses this device comes after its first events.
-    if (events.length && !this.holdsEvents()) {
-      this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
-      await this.saveToStorage(events);
-    }
+    if (!this.holdsEvents()) await this.saveWaitingEvents();
     this.send();
   }
 
@@ -181,21 +177,29 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async pushEvent(event: BaseEvent): Promise<void> {
+    this.flushQueue.push(event);
     if (this.holdsEvents()) {
-      this.flushQueue.push(event);
       if (this.flushQueue.length > this.flushSize) {
         this.flushQueue.shift();
       }
       return;
     }
 
-    await this.saveToStorage([event]);
+    await this.saveWaitingEvents();
     this.createTimer();
   }
 
-  // An event waits for a log at the flush severity only where lower logs wait too, and never on a device chosen for monitoring.
+  // Saved before the login answers, an event would be uploaded with the login and become a session of its own.
   private holdsEvents(): boolean {
-    return this.flushSeverity !== Severity.Verbose && !this.deps.isChosen();
+    return this.deps.isLoggingIn() || (this.flushSeverity !== Severity.Verbose && !this.deps.isChosen());
+  }
+
+  // The logs in the flush queue keep waiting for one at the flush severity; only its events are saved.
+  private async saveWaitingEvents(): Promise<void> {
+    const events = this.flushQueue.filter(log => log.type !== LogType.Message);
+    if (!events.length) return;
+    this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
+    await this.saveToStorage(events);
   }
 
   flush(): void {
