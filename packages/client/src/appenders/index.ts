@@ -1,2 +1,2 @@
-export { default as SBCloudAppender } from './sbcloud-appender';
+export { default as SBCloudAppender, TOKEN_REQUEST_ENDED } from './sbcloud-appender';
 export type { SBCloudAppenderDeps } from './sbcloud-appender';
