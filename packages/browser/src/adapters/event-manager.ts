@@ -6,6 +6,7 @@ import {
   RequestKind,
   RequestOutcome,
   ScreenEvent,
+  InnerLog,
   connectionClient
 } from '@shipbook/core';
 import type { IEventManager, AppState, BaseEvent } from '@shipbook/core';
@@ -156,16 +157,26 @@ class BrowserEventManager implements IEventManager {
     this.eventCallbacks.forEach(cb => cb(event));
   }
 
+  // A hook runs inside the app's own navigation, click or request, which it must never fail.
+  private guarded<T>(capture: () => T): T | undefined {
+    try {
+      return capture();
+    } catch (error) {
+      InnerLog.e('capture failed', error);
+      return undefined;
+    }
+  }
+
   private captureRoutes(): void {
     const { screenName } = this.autoCapture;
     let path: string | undefined;
     // A screen is a new path: a change of only the query or the hash is the same screen.
-    const changed = () => {
+    const changed = () => this.guarded(() => {
       if (location.pathname === path) return;
       path = location.pathname;
       const name = screenName ? screenName(path) : this.collapseIds(path);
       if (name) this.emit(new ScreenEvent(name));
-    };
+    });
 
     const { pushState, replaceState } = history;
     history.pushState = function (...args) {
@@ -191,9 +202,9 @@ class BrowserEventManager implements IEventManager {
     let lastTime = 0;
     let recent: number[] = [];
 
-    const clicked = (event: MouseEvent) => {
+    const clicked = (event: MouseEvent) => this.guarded(() => {
       // Only a control is recorded: the text of anything else on the page may be the user's own data.
-      const control = event.target instanceof Element ? event.target.closest(BrowserEventManager.CONTROLS) : null;
+      const control = event.target instanceof Element ? event.target.closest(BrowserEventManager.CONTROLS) : undefined;
       if (!control) return;
 
       const tag = control.tagName.toLowerCase();
@@ -210,7 +221,7 @@ class BrowserEventManager implements IEventManager {
 
       recent.push(now);
       this.emit(new ActionEvent('click', sender, title));
-    };
+    });
 
     // In the capture phase, so a click whose propagation the app stops is still seen.
     document.addEventListener('click', clicked, true);
@@ -228,9 +239,11 @@ class BrowserEventManager implements IEventManager {
   private captureRequests(): void {
     const originalFetch = window.fetch;
     window.fetch = (input, init) => {
-      const method = init?.method ?? (typeof input === 'object' && 'method' in input ? input.method : 'GET');
-      const url = typeof input === 'string' ? input : 'href' in input ? input.href : input.url;
-      const end = this.startRequest(method, url);
+      const end = this.guarded(() => {
+        const method = init?.method ?? (typeof input === 'object' && 'method' in input ? input.method : 'GET');
+        const url = typeof input === 'string' ? input : 'href' in input ? input.href : input.url;
+        return this.startRequest(method, url);
+      });
       const response = originalFetch(input, init);
       // A response with no status (no-cors) arrived all the same; only a rejection has no answer.
       if (end) response.then(resp => end(resp.status), () => end());
@@ -240,7 +253,7 @@ class BrowserEventManager implements IEventManager {
 
     const { open, send } = XMLHttpRequest.prototype;
     const opened = new WeakMap<XMLHttpRequest, [string, string]>();
-    const startRequest = (method: string, url: string) => this.startRequest(method, url);
+    const startRequest = (method: string, url: string) => this.guarded(() => this.startRequest(method, url));
     // The rest arguments keep their count: an explicit undefined for `async` would make the request synchronous.
     XMLHttpRequest.prototype.open = function (this: XMLHttpRequest, ...args: [string, string | URL, boolean?, (string | null)?, (string | null)?]) {
       opened.set(this, [args[0], String(args[1])]);
@@ -249,7 +262,8 @@ class BrowserEventManager implements IEventManager {
     XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body) {
       const request = opened.get(this);
       const end = request && startRequest(...request);
-      if (end) this.addEventListener('loadend', () => end(this.status || undefined));
+      // Once: the same object can be opened and sent again, and its earlier requests are done.
+      if (end) this.addEventListener('loadend', () => end(this.status || undefined), { once: true });
       return send.call(this, body);
     };
     this.stopCapture.push(() => {
@@ -260,12 +274,7 @@ class BrowserEventManager implements IEventManager {
 
   // Writes the request's start and returns what writes its end; nothing for the SDK's own calls to Shipbook.
   private startRequest(method: string, rawUrl: string): ((status?: number) => void) | undefined {
-    let url: URL;
-    try {
-      url = new URL(rawUrl, location.href);
-    } catch {
-      return undefined;
-    }
+    const url = new URL(rawUrl, location.href);
     if (!url.protocol.startsWith('http') || url.href.startsWith(connectionClient.BASE_URL)) return undefined;
 
     // Only the origin and the path, with ids collapsed: the query, the fragment and credentials never leave the page.
@@ -276,7 +285,7 @@ class BrowserEventManager implements IEventManager {
     start.requestTime = start.time;
     this.emit(start);
 
-    return (status) => {
+    return (status) => this.guarded(() => {
       // For the caller a 4xx failed too, and so did a call that got no answer.
       const outcome = status === undefined || status >= 400 ? RequestOutcome.Error : RequestOutcome.Ok;
       const end = new RequestEvent(RequestEventPhase.End, RequestKind.Http, start.method, route, undefined, undefined, undefined, undefined, undefined,
@@ -284,7 +293,7 @@ class BrowserEventManager implements IEventManager {
       end.requestId = start.requestId;
       end.requestTime = start.time;
       this.emit(end);
-    };
+    });
   }
 
   private collapseIds(path: string): string {

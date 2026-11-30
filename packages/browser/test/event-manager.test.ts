@@ -97,6 +97,16 @@ describe('browser capture', () => {
       expect(screens()).toEqual(['App', '/account']);
     });
 
+    test('a mapper that throws does not fail the app\'s navigation', () => {
+      capture({ screenName: (path: string) => { if (path === '/apps') throw new Error('bad mapper'); return path; } });
+
+      expect(() => history.pushState({}, '', '/apps')).not.toThrow();
+      history.pushState({}, '', '/account');
+
+      expect(location.pathname).toBe('/account');
+      expect(screens()).toEqual(['/', '/account']);
+    });
+
     test('routes: false captures no screen', () => {
       capture({ routes: false });
 
@@ -364,6 +374,35 @@ describe('browser capture', () => {
 
       expect(requests()[1]).toMatchObject({ event: 'end', outcome: 'error' });
       expect(sent(requests()[1])).not.toHaveProperty('status');
+    });
+
+    test('an XMLHttpRequest that is sent again ends each request once', () => {
+      capture({ routes: false });
+      const xhr = new XMLHttpRequest();
+      const finish = (status: number) => {
+        Object.defineProperty(xhr, 'status', { value: status, configurable: true });
+        xhr.dispatchEvent(new ProgressEvent('loadend'));
+      };
+
+      xhr.open('GET', '/api/apps');
+      xhr.send();
+      finish(200);
+      xhr.open('GET', '/api/account');
+      xhr.send();
+      finish(500);
+
+      expect(requests().map(request => `${request.event} ${request.route} ${request.status ?? ''}`.trim()))
+        .toEqual(['start /api/apps', 'end /api/apps 200', 'start /api/account', 'end /api/account 500']);
+    });
+
+    test('a call the capture cannot read is still made, uncaptured', async () => {
+      capture({ routes: false });
+
+      const response = await fetch('http://[not a url', { method: 'POST' });
+
+      expect(response.status).toBe(200);
+      expect(originalFetch).toHaveBeenCalledWith('http://[not a url', { method: 'POST' });
+      expect(requests()).toEqual([]);
     });
 
     test('open() passes on exactly the arguments it got, so a request stays asynchronous', () => {
