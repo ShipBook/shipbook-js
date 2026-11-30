@@ -61,7 +61,7 @@ export default class Message extends BaseLog {
 
   private parseStackTrace(): void {
     const stackString = new Error().stack!;
-    let stack = stackTraceParser.parse(stackString);
+    const stack = stackTraceParser.parse(stackString);
 
     // Remove internal SDK frames:
     // 0: parseStackTrace, 1: Message constructor, 2: Log.message, 3: Log.e/w/i/d/v
