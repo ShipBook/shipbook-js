@@ -10,7 +10,7 @@
   "scripts": {
     "build": "node ../../scripts/inject-version.js browser && tsc -b",
     "clean": "tsc -b --clean",
-    "test": "jest --passWithNoTests"
+    "test": "jest"
   },
   "repository": {
     "type": "git",
@@ -29,6 +29,10 @@
   "license": "MIT",
   "dependencies": {
     "@shipbook/client": "^2.0.0",
-    "@shipbook/core": "^2.6.0"
+    "@shipbook/core": "^2.6.0",
+    "uuid": "^9.0.0"
+  },
+  "devDependencies": {
+    "@types/uuid": "^9.0.0"
   }
 }
