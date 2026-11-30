@@ -13,11 +13,14 @@ import {
   SESSION_LINK_HEADER,
   APP_ID_HEADER,
   SDK_HEADER,
-  PAUSE_HEADER
+  PAUSE_HEADER,
+  EVENT_KIND,
+  EventState
 } from '@shipbook/core';
 import type {
   User,
   ConfigResponse,
+  BaseEvent,
   IStorage,
   IPlatform,
   IEventManager,
@@ -83,6 +86,8 @@ class SessionManager {
   private pause?: Pause;
   private backOffUntil = 0;
   private loginDue = false;
+  private config = defaultConfig;
+  private eventsUnsubscribe?: () => void;
 
   // Platform adapters
   private storage!: IStorage;
@@ -124,6 +129,9 @@ class SessionManager {
     this.pause = undefined;
     this.backOffUntil = 0;
     this.loginDue = false;
+    this.config = defaultConfig;
+    this.eventsUnsubscribe?.();
+    this.eventsUnsubscribe = undefined;
 
     const sdkHeader = `${this.platform.platformName}/${options.platformVersion ?? CLIENT_VERSION}`;
     connectionClient.setDeps({
@@ -149,6 +157,7 @@ class SessionManager {
       getUser: () => this.user,
       isPaused: () => this.dropsLogs(),
       isBlocked: () => this.isBlocked(),
+      isChosen: () => !!this.config.monitoring?.chosen,
       sendRequest: (url, body, method) =>
         connectionClient.request(url, body, method as HttpMethod)
     });
@@ -301,15 +310,12 @@ class SessionManager {
   }
 
   private readConfig(config: ConfigResponse): void {
+    this.config = config;
     if (!config.exceptionReportDisabled) {
       this.startExceptionHandler();
     }
-    if (!config.eventLoggingDisabled) {
-      this.enableAppState();
-    } else {
-      this.removeAppState();
-    }
     logManager.config(config);
+    this.subscribeEvents();
   }
 
   private startExceptionHandler(): void {
@@ -320,23 +326,28 @@ class SessionManager {
     });
   }
 
-  private appStateUnsubscribe?: () => void;
+  // Subscribed once, after the appenders exist; pushEvent decides per event, so a new answer applies at once.
+  private subscribeEvents(): void {
+    if (this.eventsUnsubscribe) return;
 
-  private enableAppState(): void {
-    if (this.appStateUnsubscribe) return;
-
-    this.appStateUnsubscribe = this.eventManager.onStateChange?.((state) => {
+    const unsubscribeState = this.eventManager.onStateChange?.((state) => {
       const orientation = this.eventManager.getOrientation?.() ?? 'unknown';
-      const event = new AppEvent('change', state, orientation);
-      logManager.push(event);
+      this.pushEvent(new AppEvent('change', state, orientation));
     });
+    const unsubscribeEvent = this.eventManager.onEvent?.(event => this.pushEvent(event));
+    this.eventsUnsubscribe = () => {
+      unsubscribeState?.();
+      unsubscribeEvent?.();
+    };
   }
 
-  private removeAppState(): void {
-    if (this.appStateUnsubscribe) {
-      this.appStateUnsubscribe();
-      this.appStateUnsubscribe = undefined;
-    }
+  // Every event of a client SDK passes here: the app's switches and the monitoring sample decide whether it is captured.
+  pushEvent(event: BaseEvent, automatic = true): void {
+    const { events, monitoring, eventLoggingDisabled } = this.config;
+    // A config from before the switches has one flag, and it stops automatic capture only.
+    const captured = monitoring?.chosen
+      || (events ? events[EVENT_KIND[event.type]!] === EventState.On : !automatic || !eventLoggingDisabled);
+    if (captured) logManager.push(event);
   }
 
   logout(): void {
@@ -381,6 +392,10 @@ class SessionManager {
       if (resp.ok) {
         const json = await resp.json() as RefreshTokenResponse;
         this.token = json.token;
+        if (json.config) {
+          this.readConfig(json.config);
+          this.storage.setObj('config', json.config);
+        }
         return true;
       } else {
         InnerLog.e('Failed to refresh token: HTTP error', resp.status);

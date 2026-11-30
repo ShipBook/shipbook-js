@@ -51,6 +51,7 @@ export interface SBCloudAppenderDeps {
   getUser: () => User | undefined;
   isPaused: () => boolean;
   isBlocked: () => boolean;
+  isChosen: () => boolean;
   sendRequest: (url: string, body: object, method: string) => Promise<Response>;
 }
 
@@ -119,8 +120,14 @@ export default class SBCloudAppender implements BaseAppender {
     }
   }
 
-  private connected(): void {
+  private async connected(): Promise<void> {
     InnerLog.i('Connected!');
+    const events = this.flushQueue.filter(log => log.type !== LogType.Message);
+    // On a first start the answer that chooses this device comes after its first events.
+    if (events.length && !this.holdsEvents()) {
+      this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
+      await this.saveToStorage(events);
+    }
     this.send();
   }
 
@@ -174,10 +181,21 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async pushEvent(event: BaseEvent): Promise<void> {
-    this.flushQueue.push(event);
-    if (this.flushQueue.length > this.flushSize) {
-      this.flushQueue.shift();
+    if (this.holdsEvents()) {
+      this.flushQueue.push(event);
+      if (this.flushQueue.length > this.flushSize) {
+        this.flushQueue.shift();
+      }
+      return;
     }
+
+    await this.saveToStorage([event]);
+    this.createTimer();
+  }
+
+  // An event waits for a log at the flush severity only where lower logs wait too, and never on a device chosen for monitoring.
+  private holdsEvents(): boolean {
+    return this.flushSeverity !== Severity.Verbose && !this.deps.isChosen();
   }
 
   flush(): void {
@@ -196,8 +214,9 @@ export default class SBCloudAppender implements BaseAppender {
     if (this.deps.isBlocked() || !this.deps.getToken()) return;
 
     try {
-      const storageData = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
+      // Before the read, so what is saved during it starts a batch of its own and keeps its session.
       this.hasLog = false;
+      const storageData = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
       const sessionsData = await this.loadSessionData(storageData);
       if (sessionsData.length === 0) return;
 
@@ -247,9 +266,12 @@ export default class SBCloudAppender implements BaseAppender {
           break;
 
         case LogType.Exception: {
-          const { name, reason, stack } = data.data as { name: string; reason: string; stack: string };
-          const exception = await new Exception(name, reason, stack).getObj();
-          sessionData?.logs.push(exception);
+          const stored = data.data as Exception;
+          const exception = new Exception(stored.name, stored.reason, stored.stack);
+          // It happened when it was stored, not now that it is read back for the upload.
+          exception.time = new Date(stored.time);
+          exception.orderId = stored.orderId;
+          sessionData?.logs.push(await exception.getObj());
           break;
         }
 

@@ -8,9 +8,13 @@ import {
   APP_ID_HEADER,
   SDK_HEADER,
   PAUSE_HEADER,
-  SESSION_LINK_HEADER
+  SESSION_LINK_HEADER,
+  ActionEvent,
+  RequestEvent,
+  RequestEventPhase,
+  RequestKind
 } from '@shipbook/core';
-import type { IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse } from '@shipbook/core';
+import type { IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse, AppState, BaseEvent, BaseLog } from '@shipbook/core';
 import sessionManager from '../src/session-manager';
 import Shipbook from '../src/shipbook';
 import { CLIENT_VERSION } from '../src/generated';
@@ -628,6 +632,436 @@ describe('SDK control plane', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
 
       expect(await Shipbook.start('app1', 'key1')).toBe(SESSION_URL);
+    });
+  });
+});
+
+describe('events: the app\'s switches, the monitoring sample and the saved queue', () => {
+  class CapturingEventManager implements IEventManager {
+    background: Array<() => void | Promise<void>> = [];
+    state: Array<(state: AppState) => void> = [];
+    event: Array<(event: BaseEvent) => void> = [];
+
+    onBackground(callback: () => void | Promise<void>) { this.background.push(callback); return () => {}; }
+    onForeground() { return () => {}; }
+    onStateChange(callback: (state: AppState) => void) { this.state.push(callback); return () => {}; }
+    onEvent(callback: (event: BaseEvent) => void) { this.event.push(callback); return () => {}; }
+    getOrientation() { return 'portrait'; }
+    destroy() {}
+  }
+
+  // Reads a batch the way IndexedDB does: what is there when the read starts, handed over later.
+  class GatedStorage extends MemoryStorage {
+    gate?: Promise<void>;
+
+    async popAllArrayObj(key: string) {
+      const all = this.arrays.get(key) ?? [];
+      this.arrays.delete(key);
+      await this.gate;
+      return all;
+    }
+  }
+
+  type Row = BaseLog & { message?: string; name?: string; event?: string; action?: string; state?: string };
+
+  const ALL_ON = { screen: 'on', action: 'on', appState: 'on', custom: 'on', request: 'on' };
+  const ALL_CLOSED = { screen: 'closed', action: 'closed', appState: 'closed', custom: 'closed', request: 'closed' };
+  const CHOSEN = { chosen: true, rate: 0.25 };
+
+  const cloud = (flushSeverity: string, extra: Partial<ConfigResponse> = {}): ConfigResponse => ({
+    appenders: [{ type: 'SBCloudAppender', name: 'cloud', config: { maxTime: 0.03, flushSeverity } }],
+    loggers: [{ name: '', severity: 'Verbose', appenderRef: 'cloud' }],
+    ...extra
+  });
+
+  let storage: GatedStorage;
+  let events: CapturingEventManager;
+  let fetchSpy: jest.SpiedFunction<typeof fetch>;
+  let answer: ConfigResponse | undefined;
+
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  const label = (row: Row) => `${row.type}:${row.message ?? row.name ?? row.action ?? row.state ?? row.event}`;
+  const storedRows = () => (storage.arrays.get('session_data') ?? [])
+    .map(item => item as { type: string; data: Row })
+    .filter(item => !['token', 'login', 'user'].includes(item.type))
+    .map(item => item.data);
+  const uploadedRows = () => fetchSpy.mock.calls
+    .filter(([url]) => String(url).endsWith('sessions/uploadSavedData'))
+    .flatMap(([, init]) => JSON.parse(init!.body as string) as { logs: Row[] }[])
+    .flatMap(session => session.logs);
+  const startWith = async (cached: ConfigResponse | undefined, fromServer = cached) => {
+    if (cached) await storage.setObj('config', cached);
+    answer = fromServer;
+    await Shipbook.start('app1', 'key1');
+    await settle();
+  };
+  const everyKind = async () => {
+    Shipbook.screen('Home');
+    Shipbook.event('purchase');
+    Shipbook.time('load')();
+    events.state.forEach(callback => callback('background'));
+    events.event.forEach(callback => callback(new ActionEvent('click', 'button', 'Save')));
+    events.event.forEach(callback => callback(new RequestEvent(RequestEventPhase.Start, RequestKind.Http, 'GET', '/apps')));
+    await settle();
+  };
+  const EVERY_KIND = ['screenEvent:Home', 'customEvent:purchase', 'timeEvent:load', 'appEvent:background', 'actionEvent:click', 'requestEvent:start'];
+
+  beforeEach(() => {
+    storage = new GatedStorage();
+    events = new CapturingEventManager();
+    Shipbook.init({ storage, platform, eventManager: events, exceptionHandler, platformVersion: '1.2.3' });
+    sessionManager.token = undefined;
+    fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => answer
+      ? new Response(JSON.stringify({ token: 'token', sessionUrl: 'url', sessionLink: 'link', config: answer }))
+      : new Response('', { status: 400 }));
+  });
+
+  afterEach(() => {
+    logManager.config({ appenders: [], loggers: [] });
+    jest.restoreAllMocks();
+  });
+
+  // The default config, in force until the first answer, also prints every log to the console.
+  const quietConsole = () => (['debug', 'error'] as const).forEach(method => jest.spyOn(console, method).mockImplementation(() => {}));
+
+  describe('for the logs', () => {
+    test('a kind that is on is captured and a closed kind is not', async () => {
+      await startWith(cloud('Verbose', { events: { screen: 'on', action: 'closed', appState: 'on', custom: 'closed', request: 'on' } }));
+
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home', 'appEvent:background', 'requestEvent:start']);
+    });
+
+    test('a kind missing from the map and a state the SDK does not know count as closed', async () => {
+      await startWith(cloud('Verbose', { events: { screen: 'withAProblem', appState: 'on' } }));
+
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(['appEvent:background']);
+    });
+
+    test('eventLoggingDisabled is not read when the config has events', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON, eventLoggingDisabled: true }));
+
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(EVERY_KIND);
+    });
+
+    test('logs and exceptions pass whatever the switches say', async () => {
+      await startWith(cloud('Verbose', { events: ALL_CLOSED }));
+
+      Shipbook.getLogger('test').i('a log');
+      await settle();
+      logManager.push(new Exception('Crash', 'boom', ''));
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['message:a log', 'exception:Crash']);
+    });
+  });
+
+  describe('for monitoring', () => {
+    test('a chosen device captures every kind whatever the switches say', async () => {
+      await startWith(cloud('Verbose', { events: ALL_CLOSED, monitoring: CHOSEN }));
+
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(EVERY_KIND);
+    });
+
+    test('a device that is not chosen gets nothing from the rate alone', async () => {
+      await startWith(cloud('Verbose', { events: ALL_CLOSED, monitoring: { chosen: false, rate: 0.25 } }));
+
+      await everyKind();
+
+      expect(storedRows()).toEqual([]);
+    });
+
+    test('a chosen device saves its events without a log line and sends them on the timer, while lower logs still wait', async () => {
+      await startWith(cloud('Warning', { events: ALL_ON, monitoring: CHOSEN }));
+      fetchSpy.mockClear();
+
+      Shipbook.getLogger('test').d('held back');
+      Shipbook.screen('Home');
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home']);
+      expect(uploadedRows()).toEqual([]);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await settle();
+
+      expect(uploadedRows().map(label)).toEqual(['screenEvent:Home']);
+      expect(storedRows()).toEqual([]);
+    });
+
+    test('a chosen device sends what it saved when the tab is hidden, before the timer', async () => {
+      await startWith(cloud('Warning', { events: ALL_ON, monitoring: CHOSEN }));
+      fetchSpy.mockClear();
+
+      Shipbook.screen('Home');
+      await settle();
+      events.background.forEach(callback => callback());
+      await settle();
+
+      expect(uploadedRows().map(label)).toEqual(['screenEvent:Home']);
+    });
+
+    test('on a first start, the events from before the answer are sent once it chooses the device', async () => {
+      quietConsole();
+      let answerLogin!: (response: Response) => void;
+      fetchSpy.mockImplementationOnce(() => new Promise<Response>(resolve => { answerLogin = resolve; }));
+      const started = Shipbook.start('app1', 'key1');
+      await settle();
+
+      Shipbook.getLogger('test').d('held back');
+      Shipbook.screen('Entry');
+      await settle();
+      expect(storedRows()).toEqual([]);
+
+      const config = cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN });
+      answerLogin(new Response(JSON.stringify({ token: 'token', sessionUrl: 'url', config })));
+      await started;
+      await settle();
+
+      expect(uploadedRows().map(label)).toEqual(['screenEvent:Entry']);
+    });
+  });
+
+  describe('a device that is not chosen', () => {
+    test('where logs are held back, an event waits for a log at the flush severity, as before', async () => {
+      await startWith(cloud('Warning', { events: ALL_ON, monitoring: { chosen: false } }));
+
+      Shipbook.screen('Home');
+      Shipbook.event('purchase');
+      await settle();
+      events.background.forEach(callback => callback());
+      await settle();
+      expect(storedRows()).toEqual([]);
+      expect(uploadedRows()).toEqual([]);
+
+      Shipbook.getLogger('test').w('a problem');
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home', 'customEvent:purchase', 'message:a problem']);
+    });
+
+    test('where every log is sent, an event is saved at once and sent on the timer with no log line', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON, monitoring: { chosen: false } }));
+      fetchSpy.mockClear();
+
+      Shipbook.screen('Home');
+      await settle();
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home']);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await settle();
+
+      expect(uploadedRows().map(label)).toEqual(['screenEvent:Home']);
+    });
+  });
+
+  describe('the answer', () => {
+    test('before any answer every kind is captured and the device counts as not chosen', async () => {
+      quietConsole();
+      await startWith(undefined);
+
+      await everyKind();
+      expect(storedRows()).toEqual([]);
+
+      Shipbook.getLogger('test').e('a problem');
+      await settle();
+
+      expect(storedRows().map(label)).toEqual([...EVERY_KIND, 'message:a problem']);
+    });
+
+    test('a config saved before the switches behaves as before: every kind is captured', async () => {
+      await startWith(cloud('Verbose'), undefined);
+
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(EVERY_KIND);
+    });
+
+    test('a config saved before the switches with eventLoggingDisabled stops automatic capture and still sends the app\'s own calls', async () => {
+      await startWith(cloud('Verbose', { eventLoggingDisabled: true }), undefined);
+
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home', 'customEvent:purchase', 'timeEvent:load']);
+    });
+
+    test('is applied when it arrives and kept with the saved config', async () => {
+      const fromServer = cloud('Verbose', { events: { ...ALL_ON, custom: 'closed' }, monitoring: { chosen: false, rate: 0.5 } });
+      await startWith(cloud('Verbose', { events: ALL_ON }), fromServer);
+
+      Shipbook.event('purchase');
+      Shipbook.screen('Home');
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home']);
+      expect(await storage.getObj('config')).toEqual(fromServer);
+    });
+
+    test('the saved answer is used by a start that gets no answer', async () => {
+      await startWith(cloud('Verbose', { events: ALL_CLOSED, monitoring: CHOSEN }), undefined);
+
+      Shipbook.screen('Home');
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home']);
+    });
+
+    test('a token refresh that carries a config applies and saves it', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON }));
+      const refreshed = cloud('Verbose', { events: { ...ALL_ON, screen: 'closed' }, monitoring: { chosen: false } });
+      fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ token: 'token2', config: refreshed })));
+
+      expect(await sessionManager.refreshToken()).toBe(true);
+      Shipbook.screen('Home');
+      Shipbook.event('purchase');
+      await settle();
+
+      expect(sessionManager.token).toBe('token2');
+      expect(storedRows().map(label)).toEqual(['customEvent:purchase']);
+      expect(await storage.getObj('config')).toEqual(refreshed);
+    });
+
+    test('a token refresh without a config keeps the one in force', async () => {
+      const config = cloud('Verbose', { events: { ...ALL_ON, custom: 'closed' } });
+      await startWith(config);
+      fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ token: 'token2' })));
+
+      expect(await sessionManager.refreshToken()).toBe(true);
+      await everyKind();
+
+      expect(storedRows().map(label)).toEqual(EVERY_KIND.filter(row => !row.startsWith('customEvent') && !row.startsWith('timeEvent')));
+      expect(await storage.getObj('config')).toEqual(config);
+    });
+
+    test('nothing new is sent in the login body', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON, monitoring: CHOSEN }));
+
+      const body = JSON.parse(fetchSpy.mock.calls[0][1]!.body as string) as object;
+
+      expect(Object.keys(body).sort()).toEqual(['appId', 'appKey', 'deviceTime', 'language', 'os', 'osVersion', 'platform', 'sdkVersion', 'storage', 'time', 'udid']);
+    });
+  });
+
+  describe('the event calls', () => {
+    let now: number;
+
+    beforeEach(async () => {
+      now = Date.UTC(2026, 10, 30, 12);
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      await startWith(cloud('Verbose', { events: ALL_ON }));
+    });
+
+    test('event() sends a custom event with its attributes and value, and no mark of its own', async () => {
+      Shipbook.event('purchase', { plan: 'pro', seats: 3 }, 49.5);
+      await settle();
+
+      const [row] = storedRows();
+      expect(row).toEqual({ type: 'customEvent', time: row.time, orderId: row.orderId, event: 'purchase', attributes: { plan: 'pro', seats: 3 }, value: 49.5 });
+    });
+
+    test('time() returns a stop function that sends how long it took', async () => {
+      const stop = Shipbook.time('search.latency', { results: 20 });
+      now += 1500;
+      expect(storedRows()).toEqual([]);
+
+      stop();
+      await settle();
+
+      expect(storedRows()).toMatchObject([{ type: 'timeEvent', name: 'search.latency', duration: 1500, attributes: { results: 20 } }]);
+    });
+
+    test('measure() times a promise and passes its result through', async () => {
+      const result = Shipbook.measure('load', new Promise<string>(resolve => setImmediate(() => { now += 250; resolve('loaded'); })));
+
+      expect(await result).toBe('loaded');
+      await settle();
+
+      expect(storedRows()).toMatchObject([{ type: 'timeEvent', name: 'load', duration: 250 }]);
+    });
+
+    test('measure() times a rejected promise too and leaves the rejection to the caller', async () => {
+      const failing = Shipbook.measure('load', async () => {
+        now += 40;
+        throw new Error('offline');
+      });
+
+      await expect(failing).rejects.toThrow('offline');
+      await settle();
+
+      expect(storedRows()).toMatchObject([{ type: 'timeEvent', name: 'load', duration: 40 }]);
+    });
+
+    test('measure() times a function that returns at once and returns its value', async () => {
+      const value: number = Shipbook.measure('parse', () => {
+        now += 7;
+        return 42;
+      });
+      await settle();
+
+      expect(value).toBe(42);
+      expect(storedRows()).toMatchObject([{ type: 'timeEvent', name: 'parse', duration: 7 }]);
+    });
+
+    test('measure() times a function that throws and throws its error', async () => {
+      expect(() => Shipbook.measure('parse', () => {
+        now += 3;
+        throw new Error('bad input');
+      })).toThrow('bad input');
+      await settle();
+
+      expect(storedRows()).toMatchObject([{ type: 'timeEvent', name: 'parse', duration: 3 }]);
+    });
+  });
+
+  describe('what is read back from storage', () => {
+    test('a stored exception keeps the time and order it happened at', async () => {
+      await startWith(cloud('Warning', { events: ALL_ON }));
+      fetchSpy.mockClear();
+
+      logManager.push(new Exception('Crash', 'boom', 'Error: boom\n    at pay (https://app.example.com/assets/index.js:10:5)'));
+      await settle();
+      const [saved] = storedRows();
+      Shipbook.getLogger('test').d('later');
+      Shipbook.getLogger('test').d('later still');
+      await new Promise(resolve => setTimeout(resolve, 5));
+      Shipbook.flush();
+      await settle();
+
+      const [uploaded] = uploadedRows() as (Row & { stackTrace: { methodName: string; lineNumber: number }[] })[];
+      expect(uploaded.name).toBe('Crash');
+      expect(uploaded.orderId).toBe(saved.orderId);
+      expect(uploaded.time).toBe(saved.time);
+      expect(uploaded.stackTrace).toMatchObject([{ methodName: 'pay', lineNumber: 10 }]);
+    });
+
+    test('a row saved while a batch is read for the upload keeps its session and goes with the next one', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON }));
+      fetchSpy.mockClear();
+      Shipbook.screen('First');
+      await settle();
+
+      let open!: () => void;
+      storage.gate = new Promise(resolve => { open = resolve; });
+      Shipbook.flush();
+      await settle();
+      Shipbook.screen('During the read');
+      await settle();
+      open();
+      await settle();
+      storage.gate = undefined;
+      Shipbook.flush();
+      await settle();
+
+      expect(uploadedRows().map(label)).toEqual(['screenEvent:First', 'screenEvent:During the read']);
     });
   });
 });

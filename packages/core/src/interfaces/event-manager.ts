@@ -1,3 +1,5 @@
+import type BaseEvent from '../models/base-event';
+
 /**
  * Event manager interface for app lifecycle events.
  * 
@@ -37,6 +39,14 @@ export interface IEventManager {
    * Get current orientation
    */
   getOrientation?(): string;
+
+  /**
+   * Subscribe to the events the platform captures by itself (screens, actions, requests).
+   * Capture starts with the first subscription, so nothing is captured before a subscriber can keep it.
+   * @param callback Function to call with each event
+   * @returns Unsubscribe function
+   */
+  onEvent?(callback: (event: BaseEvent) => void): () => void;
 
   /**
    * Clean up all subscriptions
