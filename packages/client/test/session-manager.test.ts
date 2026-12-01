@@ -472,6 +472,41 @@ describe('SDK control plane', () => {
     });
   });
 
+  describe('a token that expired (the server answers 401 and names TokenExpired in the body only)', () => {
+    const tokenExpired = () =>
+      new Response(JSON.stringify({ name: 'TokenExpired', message: 'Token Expired' }), { status: 401, statusText: 'Unauthorized' });
+    const bodyOf = (call: number) => JSON.parse(fetchSpy.mock.calls[call][1]!.body as string) as object;
+
+    test('the upload it refused is sent again with a refreshed token, and the session carries on', async () => {
+      await Shipbook.start('app1', 'key1');
+      const log = Shipbook.getLogger('test');
+      log.e('after the hour');
+      await settle();
+      fetchSpy
+        .mockImplementationOnce(async () => tokenExpired())
+        .mockImplementationOnce(async () => new Response(JSON.stringify({ token: 'refreshed' })));
+      Shipbook.flush();
+      await settle();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'sessions/uploadSavedData', 'auth/refreshSdkToken', 'sessions/uploadSavedData']);
+      expect(bodyOf(2)).toEqual({ token: 'token', appKey: 'key1' });
+      expect(headersOf(2).has('Authorization')).toBe(false);
+      expect(headersOf(3).get('Authorization')).toBe('Bearer refreshed');
+      expect(bodyOf(3)).toEqual(bodyOf(1));
+      expect(sessionManager.token).toBe('refreshed');
+      expect(await storage.arraySize('session_data')).toBe(0);
+
+      log.e('next');
+      await settle();
+      Shipbook.flush();
+      await settle();
+
+      expect(requestedPaths().slice(4)).toEqual(['sessions/uploadSavedData']);
+      expect(headersOf(4).get('Authorization')).toBe('Bearer refreshed');
+      expect(uploadedMessages()).toEqual(['after the hour', 'after the hour', 'next']);
+    });
+  });
+
   describe('a login that was rejected', () => {
     test.each([
       ['a busy 429', 429, {}, 'backing off until 2026-11-09T12:05:00.000Z: the server answered 429'],
