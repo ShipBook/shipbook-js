@@ -51,6 +51,7 @@ export interface SBCloudAppenderDeps {
   getUser: () => User | undefined;
   isPaused: () => boolean;
   isBlocked: () => boolean;
+  retryLogin: () => void;
   sendRequest: (url: string, body: object, method: string) => Promise<Response>;
 }
 
@@ -193,7 +194,12 @@ export default class SBCloudAppender implements BaseAppender {
       this.timer = undefined;
     }
 
-    if (this.deps.isBlocked() || !this.deps.getToken()) return;
+    if (this.deps.isBlocked()) return;
+    if (!this.deps.getToken()) {
+      // Here and not on every log, so an outage costs one login per maxTime; its Connected event sends what is saved.
+      this.deps.retryLogin();
+      return;
+    }
 
     try {
       const storageData = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
