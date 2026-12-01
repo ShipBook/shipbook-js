@@ -22,6 +22,7 @@ class ConnectionClient {
   private getToken: () => string | undefined = () => undefined;
   private refreshTokenFn: () => Promise<boolean> = async () => false;
   private controlPlane?: ControlPlane;
+  private refreshing = false;
 
   setDeps(options: {
     getToken: () => string | undefined;
@@ -56,18 +57,21 @@ class ConnectionClient {
       init.method = method;
     }
 
-    let resp = await fetch(this.BASE_URL + url, init);
+    const resp = await fetch(this.BASE_URL + url, init);
     this.controlPlane?.onResponse(resp, headers);
-    
-    // Handle token expiration
-    if (!resp.ok && resp.status === 401 && resp.statusText === 'TokenExpired') {
-      if (!await this.refreshTokenFn()) {
-        return resp;
-      }
-      resp = await this.request(url, body, method);
-    }
 
-    return resp;
+    if (resp.status !== 401 || this.refreshing) return resp;
+    // The server names the error in the body only: a 401's status text is "Unauthorized", or empty over HTTP/2.
+    const error = await resp.clone().json().catch(() => undefined) as { name?: string } | undefined;
+    if (error?.name !== 'TokenExpired') return resp;
+
+    // Set until the second answer: one that is TokenExpired again, or the refresh's own request answered so, must not loop.
+    this.refreshing = true;
+    try {
+      return await this.refreshTokenFn() ? await this.request(url, body, method) : resp;
+    } finally {
+      this.refreshing = false;
+    }
   }
 }
 

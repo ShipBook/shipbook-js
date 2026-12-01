@@ -28,3 +28,135 @@ describe('connectionClient without a control plane (the server SDKs)', () => {
     expect(headers.has(SDK_HEADER)).toBe(false);
   });
 });
+
+describe('connectionClient when the token has expired', () => {
+  // What the server answers: the name is in the body only. The status text is HTTP's own, and empty over HTTP/2.
+  const answer = (name: string, message: string, statusText = 'Unauthorized') =>
+    new Response(JSON.stringify({ name, message }), { status: 401, statusText });
+  const tokenExpired = (statusText?: string) => answer('TokenExpired', 'Token Expired', statusText);
+  const sentTokens = (fetchSpy: jest.SpiedFunction<typeof fetch>) =>
+    fetchSpy.mock.calls.map(([, init]) => (init!.headers as Headers).get('Authorization'));
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test.each([
+    ['HTTP/1.1', 'Unauthorized'],
+    ['HTTP/2', '']
+  ])('over %s the token is refreshed and the request is sent again with the new one', async (_name, statusText) => {
+    let token = 'expired';
+    const refreshToken = jest.fn(async () => { token = 'fresh'; return true; });
+    connectionClient.setDeps({ getToken: () => token, refreshToken });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => tokenExpired(statusText))
+      .mockImplementationOnce(async () => new Response('{}'));
+
+    const resp = await connectionClient.request('sessions/uploadSavedData', [{ logs: [] }], HttpMethod.POST);
+
+    expect(refreshToken).toHaveBeenCalledTimes(1);
+    expect(resp.status).toBe(200);
+    expect(sentTokens(fetchSpy)).toEqual(['Bearer expired', 'Bearer fresh']);
+    expect(fetchSpy.mock.calls.map(([url, init]) => [url, init!.method, init!.body])).toEqual([
+      [connectionClient.BASE_URL + 'sessions/uploadSavedData', 'POST', '[{"logs":[]}]'],
+      [connectionClient.BASE_URL + 'sessions/uploadSavedData', 'POST', '[{"logs":[]}]']
+    ]);
+  });
+
+  test('a refresh that fails hands the caller the 401, its body still unread', async () => {
+    const refreshToken = jest.fn(async () => false);
+    connectionClient.setDeps({ getToken: () => 'expired', refreshToken });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => tokenExpired());
+
+    const resp = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+    expect(refreshToken).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(resp.status).toBe(401);
+    expect(await resp.json()).toEqual({ name: 'TokenExpired', message: 'Token Expired' });
+  });
+
+  test.each([
+    ['names another error', () => answer('AuthError', 'Unauthorized')],
+    ['is not JSON', () => new Response('<html>Unauthorized</html>', { status: 401 })],
+    ['is empty', () => new Response('', { status: 401 })],
+    ['is JSON null', () => new Response('null', { status: 401 })]
+  ])('a 401 whose body %s is not refreshed, and its body is still unread', async (_name, unauthorized) => {
+    const refreshToken = jest.fn(async () => true);
+    connectionClient.setDeps({ getToken: () => 'token', refreshToken });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => unauthorized());
+
+    const resp = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+    expect(refreshToken).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(resp.status).toBe(401);
+    expect(await resp.text()).toBe(await unauthorized().text());
+  });
+
+  test('another status whose body names TokenExpired is not refreshed', async () => {
+    const refreshToken = jest.fn(async () => true);
+    connectionClient.setDeps({ getToken: () => 'token', refreshToken });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify({ name: 'TokenExpired' }), { status: 403 }));
+
+    const resp = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+    expect(refreshToken).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(resp.status).toBe(403);
+  });
+
+  describe('never loops', () => {
+    let fetchSpy: jest.SpiedFunction<typeof fetch>;
+
+    beforeEach(() => {
+      // Fails the test instead of hanging it, should a change bring a loop back.
+      fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        if (fetchSpy.mock.calls.length > 20) throw new Error('the refresh is looping');
+        return tokenExpired();
+      });
+    });
+
+    test('a request still answered TokenExpired after the refresh is sent twice, not again', async () => {
+      const refreshToken = jest.fn(async () => true);
+      connectionClient.setDeps({ getToken: () => 'still expired', refreshToken });
+
+      const resp = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+      expect(refreshToken).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(resp.status).toBe(401);
+      expect(await resp.json()).toEqual({ name: 'TokenExpired', message: 'Token Expired' });
+    });
+
+    test("the refresh's own request answered TokenExpired is not refreshed (the Node SDK logs in with the token it holds)", async () => {
+      const refreshToken = jest.fn(async () =>
+        (await connectionClient.request('auth/loginSdkServer', { appId: 'app', appKey: 'key' }, HttpMethod.POST)).ok);
+      connectionClient.setDeps({ getToken: () => 'expired', refreshToken });
+
+      const resp = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+      expect(refreshToken).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls.map(([url]) => String(url).replace(connectionClient.BASE_URL, '')))
+        .toEqual(['sessions/ingest', 'auth/loginSdkServer']);
+      expect(resp.status).toBe(401);
+    });
+
+    test('the next expired token is refreshed again', async () => {
+      let token = 'expired';
+      const refreshToken = jest.fn(async () => { token = 'fresh'; return true; });
+      connectionClient.setDeps({ getToken: () => token, refreshToken });
+      fetchSpy.mockImplementation(async (_url, init) =>
+        (init!.headers as Headers).get('Authorization') === 'Bearer fresh' ? new Response('{}') : tokenExpired());
+
+      const first = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+      token = 'expired';
+      const second = await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+      expect([first.status, second.status]).toEqual([200, 200]);
+      expect(refreshToken).toHaveBeenCalledTimes(2);
+      expect(sentTokens(fetchSpy)).toEqual(['Bearer expired', 'Bearer fresh', 'Bearer expired', 'Bearer fresh']);
+    });
+  });
+});
