@@ -260,7 +260,7 @@ class SessionManager {
     return this.isPaused() || Date.now() < this.backOffUntil;
   }
 
-  // The first log or user change after a pause or a back-off ends runs the login that is due: nothing else retries one.
+  // A login is due after a pause, a back-off or a failed token refresh; the first log, user change or send runs it, once.
   private dropsLogs(): boolean {
     if (this.isPaused()) return true;
     if (this.loginDue) this.innerLogin();
@@ -382,14 +382,19 @@ class SessionManager {
         const json = await resp.json() as RefreshTokenResponse;
         this.token = json.token;
         return true;
-      } else {
-        InnerLog.e('Failed to refresh token: HTTP error', resp.status);
+      }
+      if (resp.status >= 400 && resp.status < 500 && !this.isBlocked()) {
+        // 4xx on refreshSdkToken = integration error (app deleted, wrong appKey), as on loginSdk. A fresh login won't help.
+        InnerLog.e(`refreshSdkToken rejected with ${resp.status} — check appId/appKey. Will not retry.`);
         return false;
       }
+      InnerLog.e('Failed to refresh token: HTTP error', resp.status);
     } catch (error) {
       InnerLog.e('Failed to refresh token: network error', error);
-      return false;
     }
+    // The token is gone and the failure may pass: the next log, user change or send starts a fresh login.
+    this.loginDue = true;
+    return false;
   }
 
   getUUID(): string | undefined {
