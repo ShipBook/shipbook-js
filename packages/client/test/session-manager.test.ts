@@ -499,6 +499,77 @@ describe('SDK control plane', () => {
     });
   });
 
+  describe('a token refresh that failed', () => {
+    const REFRESH_FAILURES: [string, () => Promise<Response>][] = [
+      ['with a network error', async () => { throw new TypeError('Failed to fetch'); }],
+      ['answered 500', async () => rejected(500)]
+    ];
+
+    test.each(REFRESH_FAILURES)('%s: the next log logs in again and is uploaded', async (_name, answer) => {
+      await Shipbook.start('app1', 'key1');
+      fetchSpy.mockImplementationOnce(answer);
+
+      expect(await sessionManager.refreshToken()).toBe(false);
+      expect(sessionManager.token).toBeUndefined();
+      Shipbook.getLogger('test').e('after the failed refresh');
+      await settle();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/refreshSdkToken', 'auth/loginSdk', 'sessions/uploadSavedData']);
+      expect(uploadedMessages()).toEqual(['after the failed refresh']);
+      expect(sessionManager.token).toBe('token');
+    });
+
+    test.each(REFRESH_FAILURES)('%s: a flush logs in again too, and what was saved before is uploaded', async (_name, answer) => {
+      await Shipbook.start('app1', 'key1');
+      Shipbook.getLogger('test').e('saved before the refresh');
+      await settle();
+      fetchSpy.mockImplementationOnce(answer);
+      await sessionManager.refreshToken();
+
+      Shipbook.flush();
+      await settle();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/refreshSdkToken', 'auth/loginSdk', 'sessions/uploadSavedData']);
+      expect(uploadedMessages()).toEqual(['saved before the refresh']);
+    });
+
+    test('answered 401 is an integration error: nothing logs in again, and logs wait in storage', async () => {
+      const error = jest.spyOn(InnerLog, 'e');
+      await Shipbook.start('app1', 'key1');
+      fetchSpy.mockImplementationOnce(async () => rejected(401, { 'Retry-After': '120' }));
+
+      expect(await sessionManager.refreshToken()).toBe(false);
+      Shipbook.getLogger('test').e('kept');
+      await settle();
+      Shipbook.flush();
+      await settle();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/refreshSdkToken']);
+      expect(storedMessages()).toEqual(['kept']);
+      expect(error).toHaveBeenCalledWith('refreshSdkToken rejected with 401 — check appId/appKey. Will not retry.');
+    });
+
+    test('answered 429 backs off, and the first log afterwards logs in again', async () => {
+      const error = jest.spyOn(InnerLog, 'e');
+      await Shipbook.start('app1', 'key1');
+      fetchSpy.mockImplementationOnce(async () => rejected(429, { 'Retry-After': '60' }));
+
+      expect(await sessionManager.refreshToken()).toBe(false);
+      now += 60 * 1000 - 1;
+      Shipbook.getLogger('test').e('kept');
+      await settle();
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/refreshSdkToken']);
+
+      now += 1;
+      Shipbook.getLogger('test').e('after the back-off');
+      await settle();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/refreshSdkToken', 'auth/loginSdk', 'sessions/uploadSavedData']);
+      expect(uploadedMessages()).toEqual(['kept', 'after the back-off']);
+      expect(error).not.toHaveBeenCalledWith(expect.stringContaining('check appId/appKey'));
+    });
+  });
+
   describe('logout', () => {
     test('starts a new session, but not while paused', async () => {
       await Shipbook.start('app1', 'key1');
