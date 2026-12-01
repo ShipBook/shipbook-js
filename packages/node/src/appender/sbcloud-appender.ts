@@ -3,15 +3,12 @@ import { Severity, SeverityUtil, LogType, RequestEventPhase, InnerLog, connectio
 import { PLATFORM_VERSION } from '../generated/version';
 import { requestContext } from '../context/request-context';
 import { storage } from '../adapters/storage';
-import { authManager } from '../auth/auth-manager';
+import { authManager, busySeconds } from '../auth/auth-manager';
 import { randomUUID } from 'crypto';
 import * as os from 'os';
 
 const MACHINE_UDID_KEY = 'machine_udid';
-// Busy (429/503): wait Retry-After, 300 s without one, at most an hour, as the mobile SDKs do.
-const BUSY_DEFAULT_SECONDS = 300;
-const BUSY_MAX_SECONDS = 3600;
-// Any other failure doubles the wait from maxTime up to this.
+// A failure that isn't a busy answer doubles the wait from maxTime up to this.
 const FAILURE_MAX_SECONDS = 300;
 
 // Mobile's flushQueue, one per request: what waits here goes up only with a log at or above flushSeverity.
@@ -216,10 +213,7 @@ export class SBCloudAppender implements BaseAppender {
     }
     InnerLog.e('Ingest failed: ' + response.status + ' ' + await response.text());
     // Busy: the server kept nothing and asks to resend later.
-    if (response.status === 429 || response.status === 503) {
-      const retryAfter = parseInt(response.headers.get('Retry-After') ?? '', 10);
-      return this.requeue(sessions, Math.min(retryAfter > 0 ? retryAfter : BUSY_DEFAULT_SECONDS, BUSY_MAX_SECONDS));
-    }
+    if (response.status === 429 || response.status === 503) return this.requeue(sessions, busySeconds(response));
     // A server error is retried, backing off; any other 4xx would fail the same way again.
     if (response.status >= 500) this.requeue(sessions, this.failureWait());
   }
