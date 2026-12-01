@@ -56,6 +56,11 @@ class ShipbookNode {
         return true;
       }
     });
+    authManager.onLogin = config => {
+      this.applyConfig(config);
+      // What was saved while logged out has no timer left to send it.
+      logManager.flush();
+    };
 
     // Load persisted config
     const cached = await storage.getObj<ConfigResponse>(this.configKey);
@@ -68,12 +73,15 @@ class ShipbookNode {
       return undefined;
     }
 
-    // Apply and persist server config
-    logManager.config(result.config);
-    storage.setObj(this.configKey, result.config);
-    this.scheduleConfigRefresh(result.config.configRefreshInterval);
+    this.applyConfig(result.config);
 
     return undefined;
+  }
+
+  private applyConfig(config: ConfigResponse): void {
+    logManager.config(config);
+    storage.setObj(this.configKey, config);
+    this.scheduleConfigRefresh(config.configRefreshInterval);
   }
 
   // Nearest package.json wins — walking past one without a version would grab an unrelated manifest
@@ -111,11 +119,7 @@ class ShipbookNode {
         return;
       }
 
-      const newConfig: ConfigResponse = await response.json();
-      logManager.config(newConfig);
-      storage.setObj(this.configKey, newConfig);
-
-      this.scheduleConfigRefresh(newConfig.configRefreshInterval);
+      this.applyConfig(await response.json());
     } catch (error) {
       InnerLog.e('Config refresh error:', error);
       this.scheduleConfigRefresh();
