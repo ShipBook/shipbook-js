@@ -12,7 +12,9 @@ import {
   ActionEvent,
   RequestEvent,
   RequestEventPhase,
-  RequestKind
+  RequestKind,
+  VitalEvent,
+  VitalName
 } from '@shipbook/core';
 import type { IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse, AppState, BaseEvent, BaseLog } from '@shipbook/core';
 import sessionManager from '../src/session-manager';
@@ -641,12 +643,14 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
     background: Array<() => void | Promise<void>> = [];
     state: Array<(state: AppState) => void> = [];
     event: Array<(event: BaseEvent) => void> = [];
+    current: AppState = 'active';
 
     onBackground(callback: () => void | Promise<void>) { this.background.push(callback); return () => {}; }
     onForeground() { return () => {}; }
     onStateChange(callback: (state: AppState) => void) { this.state.push(callback); return () => {}; }
     onEvent(callback: (event: BaseEvent) => void) { this.event.push(callback); return () => {}; }
     getOrientation() { return 'portrait'; }
+    getCurrentState() { return this.current; }
     destroy() {}
   }
 
@@ -862,6 +866,188 @@ describe('events: the app\'s switches, the monitoring sample and the saved queue
       await settle();
 
       expect(uploadedRows().map(label)).toEqual(['screenEvent:Entry']);
+    });
+  });
+
+  describe('vitals', () => {
+    const measure = async () => {
+      events.event.forEach(callback => callback(new VitalEvent(VitalName.Lcp, 1250.7)));
+      await settle();
+    };
+
+    test('a chosen device captures a vital, whatever the switches say', async () => {
+      await startWith(cloud('Verbose', { events: ALL_CLOSED, monitoring: CHOSEN }));
+
+      await measure();
+
+      const [row] = storedRows();
+      expect(storedRows()).toEqual([{ type: 'vitalEvent', time: row.time, orderId: row.orderId, name: 'lcp', value: 1250.7 }]);
+    });
+
+    test('a device the last answer did not choose captures no vital, even with every kind on', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON, monitoring: { chosen: false, rate: 0.25 } }));
+
+      await measure();
+
+      expect(storedRows()).toEqual([]);
+    });
+
+    test('an answer that says nothing about monitoring does not stop a vital, also with every kind closed', async () => {
+      await startWith(cloud('Verbose', { events: ALL_CLOSED }));
+
+      await measure();
+
+      expect(storedRows().map(label)).toEqual(['vitalEvent:lcp']);
+    });
+
+    test('before any answer a vital is captured, and it waits with the events for a problem', async () => {
+      quietConsole();
+      await start(undefined, undefined);
+
+      await measure();
+      expect(storedRows()).toEqual([]);
+      Shipbook.getLogger('test').e('a problem');
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['vitalEvent:lcp', 'message:a problem']);
+    });
+
+    test('the saved answer decides for a start that gets no answer', async () => {
+      await start(cloud('Verbose', { events: ALL_ON, monitoring: { chosen: false } }), undefined);
+
+      await measure();
+
+      expect(storedRows()).toEqual([]);
+    });
+
+    test('an answer that stops choosing the device stops its vitals at once', async () => {
+      await startWith(cloud('Verbose', { events: ALL_ON, monitoring: CHOSEN }));
+      fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({
+        token: 'token2', config: cloud('Verbose', { events: ALL_ON, monitoring: { chosen: false } })
+      })));
+
+      expect(await sessionManager.refreshToken()).toBe(true);
+      await measure();
+
+      expect(storedRows()).toEqual([]);
+    });
+  });
+
+  describe('a tab that is hidden', () => {
+    const uploads = () => fetchSpy.mock.calls
+      .filter(([url]) => String(url).endsWith('sessions/uploadSavedData'))
+      .map(([, init]) => ({
+        keepalive: init!.keepalive,
+        sessions: (JSON.parse(init!.body as string) as { token?: string; login?: object; logs: Row[] }[])
+          .map(session => ({ ...session, logs: session.logs.map(label) }))
+      }));
+    // What web-vitals and the event manager do as a tab is hidden, all before the appender is told.
+    const hide = () => {
+      events.current = 'background';
+      events.event.forEach(callback => callback(new VitalEvent(VitalName.Inp, 96)));
+      events.event.forEach(callback => callback(new VitalEvent(VitalName.Cls, 0.08)));
+      events.state.forEach(callback => callback('background'));
+      events.background.forEach(callback => callback());
+    };
+    const aTask = () => new Promise(resolve => setTimeout(resolve, 10));
+
+    test('the events of that moment go up from memory before anything is awaited, in a request that outlives the page', async () => {
+      await startWith(cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN }));
+      fetchSpy.mockClear();
+
+      hide();
+
+      expect(uploads()).toEqual([{ keepalive: true, sessions: [{ token: 'token', logs: ['vitalEvent:inp', 'vitalEvent:cls', 'appEvent:background'] }] }]);
+      expect(storage.arrays.get('session_data')).toBeUndefined();
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await settle();
+      expect(uploads()).toHaveLength(1);
+      expect(storedRows()).toEqual([]);
+    });
+
+    test('what was saved before goes up as before, in an upload of its own', async () => {
+      await startWith(cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN }));
+      Shipbook.screen('Home');
+      await settle();
+      fetchSpy.mockClear();
+
+      hide();
+      await aTask();
+      await settle();
+
+      expect(uploads().map(upload => upload.sessions.flatMap(session => session.logs)))
+        .toEqual([['vitalEvent:inp', 'vitalEvent:cls', 'appEvent:background'], ['screenEvent:Home']]);
+    });
+
+    test.each([
+      ['is answered 500', async () => new Response('', { status: 500 })],
+      ['gets no answer, or is too large for the browser to keep alive', async () => { throw new TypeError('Failed to fetch'); }]
+    ])('an upload from memory that %s leaves its events in storage, and the timer sends them', async (_name, answerUpload) => {
+      await startWith(cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN }));
+      fetchSpy.mockClear();
+      fetchSpy.mockImplementationOnce(answerUpload);
+
+      hide();
+      await aTask();
+      await settle();
+      expect(storedRows().map(label)).toEqual(['vitalEvent:inp', 'vitalEvent:cls', 'appEvent:background']);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await settle();
+
+      expect(uploads().map(upload => upload.keepalive)).toEqual([true, undefined]);
+      expect(uploads()[1].sessions).toEqual([{ token: 'token', logs: ['vitalEvent:inp', 'vitalEvent:cls', 'appEvent:background'] }]);
+      expect(storedRows()).toEqual([]);
+    });
+
+    test('an event that comes while the tab stays hidden is saved a moment later and sent on the timer', async () => {
+      await startWith(cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN }));
+      fetchSpy.mockClear();
+      events.current = 'background';
+
+      events.event.forEach(callback => callback(new RequestEvent(RequestEventPhase.Start, RequestKind.Http, 'GET', '/poll')));
+      expect(storedRows()).toEqual([]);
+      await aTask();
+      await settle();
+      expect(storedRows().map(label)).toEqual(['requestEvent:start']);
+      expect(uploads()).toEqual([]);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await settle();
+
+      expect(uploads()).toEqual([{ keepalive: undefined, sessions: [{ token: 'token', logs: ['requestEvent:start'] }] }]);
+    });
+
+    test('where events are held back, nothing goes up from memory: they wait for a problem, as before', async () => {
+      await startWith(cloud('Warning', { events: ALL_ON, monitoring: { chosen: false } }));
+      fetchSpy.mockClear();
+
+      Shipbook.screen('Home');
+      hide();
+      await aTask();
+      await settle();
+      expect(uploads()).toEqual([]);
+      expect(storedRows()).toEqual([]);
+
+      Shipbook.getLogger('test').w('a problem');
+      await aTask();
+      await settle();
+
+      expect(storedRows().map(label)).toEqual(['screenEvent:Home', 'appEvent:background', 'message:a problem']);
+    });
+
+    test('without a token nothing goes up from memory, and the events are saved with the login, as before', async () => {
+      await start(cloud('Warning', { events: ALL_CLOSED, monitoring: CHOSEN }), undefined);
+      fetchSpy.mockClear();
+
+      hide();
+      await aTask();
+      await settle();
+
+      expect(uploads()).toEqual([]);
+      const saved = (storage.arrays.get('session_data') ?? []) as { type: string }[];
+      expect(saved.map(item => item.type)).toEqual(['login', 'vitalEvent', 'vitalEvent', 'appEvent']);
     });
   });
 

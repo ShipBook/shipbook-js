@@ -1,4 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
+import { onCLS, onFCP, onINP, onLCP, onTTFB } from 'web-vitals';
+import type { Metric } from 'web-vitals';
 import {
   ActionEvent,
   RequestEvent,
@@ -6,6 +8,8 @@ import {
   RequestKind,
   RequestOutcome,
   ScreenEvent,
+  VitalEvent,
+  VitalName,
   InnerLog,
   connectionClient
 } from '@shipbook/core';
@@ -25,7 +29,7 @@ export interface AutoCapture {
 }
 
 /**
- * Browser event manager adapter: tab visibility, and the capture of routes, clicks and API calls
+ * Browser event manager adapter: tab visibility, and the capture of routes, clicks, API calls and vitals
  */
 class BrowserEventManager implements IEventManager {
   private static readonly ID_SEGMENT = /^(\d+|[0-9a-f]{16,}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
@@ -37,6 +41,11 @@ class BrowserEventManager implements IEventManager {
   private static readonly MAX_TITLE_LENGTH = 40;
   private static readonly MAX_CLICKS_PER_SECOND = 20;
   private static readonly REPEAT_MS = 500;
+  private static readonly VITALS: Record<Metric['name'], VitalName> = {
+    TTFB: VitalName.Ttfb, FCP: VitalName.Fcp, LCP: VitalName.Lcp, INP: VitalName.Inp, CLS: VitalName.Cls
+  };
+  private static readonly SCREEN_LOAD_QUIET_MS = 100;
+  private static readonly SCREEN_LOAD_MAX_MS = 30000;
 
   autoCapture: AutoCapture = {};
 
@@ -45,6 +54,8 @@ class BrowserEventManager implements IEventManager {
   private stateChangeCallbacks: Array<(state: AppState) => void> = [];
   private eventCallbacks: Array<(event: BaseEvent) => void> = [];
   private stopCapture: Array<() => void> = [];
+  private vitalsObserved = false;
+  private screenLoad?: { start: number; waits: number; quiet?: ReturnType<typeof setTimeout> };
   private visibilityHandler?: () => void;
   private beforeUnloadHandler?: () => void;
 
@@ -72,6 +83,7 @@ class BrowserEventManager implements IEventManager {
       this.backgroundCallbacks.forEach(cb => cb());
     };
 
+    // On the document, so it runs after web-vitals' capture listener on the window: inp and cls are out before the upload.
     document.addEventListener('visibilitychange', this.visibilityHandler);
     window.addEventListener('beforeunload', this.beforeUnloadHandler);
   }
@@ -112,6 +124,7 @@ class BrowserEventManager implements IEventManager {
       this.captureRequests();
       if (this.autoCapture.clicks !== false) this.captureClicks();
       if (this.autoCapture.routes !== false) this.captureRoutes();
+      this.captureVitals();
     }
     return () => {
       const index = this.eventCallbacks.indexOf(callback);
@@ -170,12 +183,24 @@ class BrowserEventManager implements IEventManager {
   private captureRoutes(): void {
     const { screenName } = this.autoCapture;
     let path: string | undefined;
+    // A load is measured only while nothing else happens: no other route, no click, and the tab in front.
+    const cancelLoad = () => {
+      clearTimeout(this.screenLoad?.quiet);
+      this.screenLoad = undefined;
+    };
     // A screen is a new path: a change of only the query or the hash is the same screen.
     const changed = () => this.guarded(() => {
       if (location.pathname === path) return;
+      const first = path === undefined;
       path = location.pathname;
+      cancelLoad();
       const name = screenName ? screenName(path) : this.collapseIds(path);
-      if (name) this.emit(new ScreenEvent(name));
+      if (!name) return;
+      this.emit(new ScreenEvent(name));
+      // The first screen loads with the page, which lcp measures; a hidden tab draws no frame to wait for.
+      if (first || document.visibilityState !== 'visible') return;
+      this.screenLoad = { start: performance.now(), waits: 0 };
+      requestAnimationFrame(this.screenLoadWaits()!);
     });
 
     const { pushState, replaceState } = history;
@@ -188,13 +213,47 @@ class BrowserEventManager implements IEventManager {
       changed();
     };
     window.addEventListener('popstate', changed);
+    document.addEventListener('click', cancelLoad, true);
+    document.addEventListener('visibilitychange', cancelLoad);
     this.stopCapture.push(() => {
       history.pushState = pushState;
       history.replaceState = replaceState;
       window.removeEventListener('popstate', changed);
+      document.removeEventListener('click', cancelLoad, true);
+      document.removeEventListener('visibilitychange', cancelLoad);
+      cancelLoad();
     });
 
     changed();
+  }
+
+  // The loading screen waits for one more thing, its next frame or an API call; the returned function ends that wait.
+  private screenLoadWaits(): (() => void) | undefined {
+    const load = this.screenLoad;
+    if (!load) return undefined;
+    load.waits++;
+    clearTimeout(load.quiet);
+    return () => {
+      if (load !== this.screenLoad || --load.waits) return;
+      const duration = Math.round(performance.now() - load.start);
+      // An app draws an answer and then asks for more, so a call that starts within the quiet time is part of the load.
+      load.quiet = setTimeout(() => this.guarded(() => {
+        this.screenLoad = undefined;
+        if (duration <= BrowserEventManager.SCREEN_LOAD_MAX_MS) this.emit(new VitalEvent(VitalName.ScreenLoad, duration));
+      }), BrowserEventManager.SCREEN_LOAD_QUIET_MS);
+    };
+  }
+
+  // web-vitals keeps its observers for the life of the page, so they start once however often capture starts.
+  private captureVitals(): void {
+    if (this.vitalsObserved) return;
+    this.vitalsObserved = true;
+    const report = (metric: Metric) => this.guarded(() => {
+      // A page restored from the back/forward cache did not load, and its values count from the restore.
+      if (metric.navigationType === 'back-forward-cache') return;
+      this.emit(new VitalEvent(BrowserEventManager.VITALS[metric.name], metric.value));
+    });
+    for (const observe of [onTTFB, onFCP, onLCP, onINP, onCLS]) this.guarded(() => observe(report));
   }
 
   private captureClicks(): void {
@@ -284,8 +343,10 @@ class BrowserEventManager implements IEventManager {
     start.requestId = uuidv4();
     start.requestTime = start.time;
     this.emit(start);
+    const answered = this.screenLoadWaits();
 
     return (status) => this.guarded(() => {
+      answered?.();
       // For the caller a 4xx failed too, and so did a call that got no answer.
       const outcome = status === undefined || status >= 400 ? RequestOutcome.Error : RequestOutcome.Ok;
       const end = new RequestEvent(RequestEventPhase.End, RequestKind.Http, start.method, route, undefined, undefined, undefined, undefined, undefined,

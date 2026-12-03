@@ -53,7 +53,7 @@ export interface SBCloudAppenderDeps {
   isBlocked: () => boolean;
   isChosen: () => boolean;
   isLoggingIn: () => boolean;
-  sendRequest: (url: string, body: object, method: string) => Promise<Response>;
+  sendRequest: (url: string, body: object, method: string, keepalive?: boolean) => Promise<Response>;
 }
 
 export default class SBCloudAppender implements BaseAppender {
@@ -85,7 +85,9 @@ export default class SBCloudAppender implements BaseAppender {
     // Subscribe to background events for flushing
     this.unsubscribeBackground = this.deps.eventManager.onBackground(async () => {
       InnerLog.d('Entered background');
+      const sent = this.sendWaitingEvents();
       await this.send();
+      await sent;
     });
 
     SBCloudAppender.started = true;
@@ -178,6 +180,8 @@ export default class SBCloudAppender implements BaseAppender {
 
   private async pushEvent(event: BaseEvent): Promise<void> {
     this.flushQueue.push(event);
+    // A hidden page may be gone before a save ends, so the upload that "hidden" starts gets this task to take the event from memory.
+    if (this.deps.eventManager.getCurrentState?.() === 'background') await new Promise(resolve => setTimeout(resolve));
     if (this.holdsEvents()) {
       if (this.flushQueue.length > this.flushSize) {
         this.flushQueue.shift();
@@ -200,6 +204,22 @@ export default class SBCloudAppender implements BaseAppender {
     if (!events.length) return;
     this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
     await this.saveToStorage(events);
+  }
+
+  // The request leaves before the first await and outlives its page; storage could not be read or written in time.
+  private async sendWaitingEvents(): Promise<void> {
+    const token = this.deps.getToken();
+    if (!token || this.deps.isBlocked() || this.holdsEvents()) return;
+    const events = this.flushQueue.filter(log => log.type !== LogType.Message);
+    if (!events.length) return;
+    this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
+
+    const taken = await this.deps.sendRequest('sessions/uploadSavedData', [{ token, logs: events }], 'POST', true)
+      .then(resp => resp.ok, () => false);
+    if (taken) return;
+    // Not taken, or too large for the browser to keep alive: the next upload carries them.
+    await this.saveToStorage(events);
+    this.createTimer();
   }
 
   flush(): void {

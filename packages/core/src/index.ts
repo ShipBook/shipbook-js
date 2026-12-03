@@ -26,6 +26,8 @@ export {
   ActionEvent,
   CustomEvent,
   TimeEvent,
+  VitalEvent,
+  VitalName,
   EventKind,
   EventState,
   EVENT_KIND,

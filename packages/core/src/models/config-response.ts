@@ -14,7 +14,7 @@ export enum EventState {
   Closed = 'closed'
 }
 
-// The switch each type of row sits behind; logs and exceptions are behind none.
+// The switch each type of row sits behind; logs, exceptions and vitals are behind none.
 export const EVENT_KIND: Partial<Record<LogType, EventKind>> = {
   [LogType.ScreenEvent]: EventKind.Screen,
   [LogType.ActionEvent]: EventKind.Action,

@@ -1,6 +1,7 @@
 import ActionEvent from '../src/models/action-event';
 import CustomEvent from '../src/models/custom-event';
 import TimeEvent from '../src/models/time-event';
+import VitalEvent, { VitalName } from '../src/models/vital-event';
 import BaseLog, { LogType } from '../src/models/base-log';
 import type { Attributes } from '../src/models/attributes';
 import { EVENT_KIND, EventKind } from '../src/models/config-response';
@@ -86,7 +87,34 @@ describe('own events', () => {
     });
   });
 
-  test('every event type sits behind a switch, and logs and exceptions behind none', () => {
+  test('a vital is a row with its name and value, and nothing else when it has no frames', () => {
+    const before = BaseLog.count;
+    const event = new VitalEvent(VitalName.ColdStart, 812.5);
+
+    expect(JSON.parse(JSON.stringify(event))).toEqual({
+      type: 'vitalEvent',
+      time: event.time.toISOString(),
+      orderId: before + 1,
+      name: 'coldStart',
+      value: 812.5
+    });
+  });
+
+  test('a frames vital carries how many frames were slow and frozen', () => {
+    const event = JSON.parse(JSON.stringify(new VitalEvent(VitalName.Frames, 1800, 30, 2)));
+
+    expect(event).toMatchObject({ type: 'vitalEvent', name: 'frames', value: 1800, slow: 30, frozen: 2 });
+  });
+
+  test('a score of zero is sent as a value, not left out', () => {
+    expect(JSON.parse(JSON.stringify(new VitalEvent(VitalName.Cls, 0)))).toMatchObject({ name: 'cls', value: 0 });
+  });
+
+  test('the vital names are the ones the server knows', () => {
+    expect(Object.values(VitalName)).toEqual(['coldStart', 'warmStart', 'screenLoad', 'frames', 'ttfb', 'fcp', 'lcp', 'inp', 'cls']);
+  });
+
+  test('every event type sits behind a switch, and logs, exceptions and vitals behind none', () => {
     expect(EVENT_KIND).toEqual({
       screenEvent: EventKind.Screen,
       actionEvent: EventKind.Action,

@@ -1,6 +1,20 @@
 import { connectionClient, LogType } from '@shipbook/core';
-import type { ActionEvent, BaseEvent, RequestEvent, ScreenEvent } from '@shipbook/core';
+import type { ActionEvent, BaseEvent, RequestEvent, ScreenEvent, VitalEvent } from '@shipbook/core';
+import type { Metric } from 'web-vitals';
 import { eventManager } from '../src/adapters/event-manager';
+
+type Report = (metric: Pick<Metric, 'name' | 'value' | 'navigationType'>) => void;
+type Observer = 'onTTFB' | 'onFCP' | 'onLCP' | 'onINP' | 'onCLS';
+
+// Stands in for web-vitals: keeps the callback each vital was observed with, so a test reports as the browser would.
+const mockReports: Partial<Record<Observer, Report>> = {};
+const mockObserved: Observer[] = [];
+const mockUnsupported = new Set<Observer>();
+jest.mock('web-vitals', () => Object.fromEntries((['onTTFB', 'onFCP', 'onLCP', 'onINP', 'onCLS'] as const).map(observer => [observer, (report: Report) => {
+  mockObserved.push(observer);
+  if (mockUnsupported.has(observer)) throw new TypeError(`${observer}: the browser lacks what it reads`);
+  mockReports[observer] = report;
+}])));
 
 describe('browser capture', () => {
   let captured: BaseEvent[];
@@ -14,6 +28,7 @@ describe('browser capture', () => {
   const screens = () => captured.filter((event): event is ScreenEvent => event.type === LogType.ScreenEvent).map(event => event.name);
   const actions = () => captured.filter((event): event is ActionEvent => event.type === LogType.ActionEvent);
   const requests = () => captured.filter((event): event is RequestEvent => event.type === LogType.RequestEvent);
+  const vitals = () => captured.filter((event): event is VitalEvent => event.type === LogType.VitalEvent);
   const sent = (event: BaseEvent) => JSON.parse(JSON.stringify(event)) as Record<string, unknown>;
 
   beforeEach(() => {
@@ -426,6 +441,341 @@ describe('browser capture', () => {
       expect(XMLHttpRequest.prototype.open).toBe(open);
       expect(XMLHttpRequest.prototype.send).toBe(send);
       expect(requests()).toEqual([]);
+    });
+  });
+
+  describe('web vitals', () => {
+    // The manager of the other tests observed its vitals at its first capture; a page's first capture needs a manager of its own.
+    const onANewPage = (use: (page: typeof eventManager) => void) => jest.isolateModules(() => {
+      const reports = { ...mockReports };
+      mockObserved.length = 0;
+      const { eventManager: page } = require('../src/adapters/event-manager') as typeof import('../src/adapters/event-manager');
+      try {
+        use(page);
+      } finally {
+        page.destroy();
+        mockUnsupported.clear();
+        Object.assign(mockReports, reports);
+      }
+    });
+
+    test('each web vital is a row with its name and the value the browser reported', () => {
+      capture();
+
+      mockReports.onTTFB!({ name: 'TTFB', value: 180.4, navigationType: 'navigate' });
+      mockReports.onFCP!({ name: 'FCP', value: 612.3, navigationType: 'navigate' });
+      mockReports.onLCP!({ name: 'LCP', value: 1250.7, navigationType: 'reload' });
+      mockReports.onINP!({ name: 'INP', value: 96, navigationType: 'navigate' });
+      mockReports.onCLS!({ name: 'CLS', value: 0.08, navigationType: 'navigate' });
+
+      const row = (name: string, value: number) => ({ type: 'vitalEvent', time: expect.any(String), orderId: expect.any(Number), name, value });
+      expect(vitals().map(sent)).toEqual([row('ttfb', 180.4), row('fcp', 612.3), row('lcp', 1250.7), row('inp', 96), row('cls', 0.08)]);
+    });
+
+    test('a score of zero is a row too', () => {
+      capture();
+
+      mockReports.onCLS!({ name: 'CLS', value: 0, navigationType: 'navigate' });
+
+      expect(vitals()).toMatchObject([{ name: 'cls', value: 0 }]);
+    });
+
+    test('inp and cls reported again at a later hide are rows with the value so far', () => {
+      capture();
+
+      mockReports.onINP!({ name: 'INP', value: 96, navigationType: 'navigate' });
+      mockReports.onCLS!({ name: 'CLS', value: 0.02, navigationType: 'navigate' });
+      mockReports.onINP!({ name: 'INP', value: 240, navigationType: 'navigate' });
+      mockReports.onCLS!({ name: 'CLS', value: 0.11, navigationType: 'navigate' });
+
+      expect(vitals().map(vital => [vital.name, vital.value])).toEqual([['inp', 96], ['cls', 0.02], ['inp', 240], ['cls', 0.11]]);
+    });
+
+    test('a page restored from the back/forward cache did not load, so it sends no vital', () => {
+      capture();
+
+      mockReports.onTTFB!({ name: 'TTFB', value: 0, navigationType: 'back-forward-cache' });
+      mockReports.onLCP!({ name: 'LCP', value: 31.5, navigationType: 'back-forward-cache' });
+      mockReports.onCLS!({ name: 'CLS', value: 0.3, navigationType: 'back-forward-cache' });
+
+      expect(vitals()).toEqual([]);
+    });
+
+    test('each vital is observed once for the page, however often capture starts', () => {
+      onANewPage(page => {
+        const rows: BaseEvent[] = [];
+        page.onEvent(() => {})();
+        page.onEvent(event => rows.push(event));
+
+        expect([...mockObserved].sort()).toEqual(['onCLS', 'onFCP', 'onINP', 'onLCP', 'onTTFB']);
+        mockReports.onLCP!({ name: 'LCP', value: 900, navigationType: 'navigate' });
+        expect(rows.map(row => sent(row).name)).toEqual(['/', 'lcp']);
+      });
+    });
+
+    test('nothing is captured after the last subscriber leaves', () => {
+      capture();
+      stop();
+
+      mockReports.onLCP!({ name: 'LCP', value: 900, navigationType: 'navigate' });
+
+      expect(vitals()).toEqual([]);
+    });
+
+    test('a subscriber that throws does not fail the browser\'s report', () => {
+      capture();
+      const stopThrowing = eventManager.onEvent(() => { throw new Error('bad subscriber'); });
+
+      expect(() => mockReports.onLCP!({ name: 'LCP', value: 900, navigationType: 'navigate' })).not.toThrow();
+      stopThrowing();
+    });
+
+    test('a vital the browser cannot observe does not stop the others, the routes or the app', () => {
+      mockUnsupported.add('onTTFB').add('onLCP');
+      onANewPage(page => {
+        const rows: BaseEvent[] = [];
+
+        expect(() => page.onEvent(event => rows.push(event))).not.toThrow();
+        mockReports.onFCP!({ name: 'FCP', value: 612.3, navigationType: 'navigate' });
+        mockReports.onCLS!({ name: 'CLS', value: 0.08, navigationType: 'navigate' });
+
+        expect(rows.map(row => sent(row).name)).toEqual(['/', 'fcp', 'cls']);
+      });
+    });
+  });
+
+  describe('screen load', () => {
+    let answers: Array<() => void>;
+
+    const loads = () => vitals().filter(vital => vital.name === 'screenLoad').map(vital => vital.value);
+    const rows = () => captured.filter(event => event.type !== LogType.RequestEvent).map(event => sent(event).name);
+    // A fetch answers through promises, which the fake clock does not run.
+    const answer = async (call = 0) => {
+      answers[call]();
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+    const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms);
+    const FRAME = 16;
+    const QUIET = 100;
+
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
+      answers = [];
+      originalFetch.mockImplementation(() => new Promise(resolve => answers.push(() => resolve(new Response('{}')))));
+    });
+
+    afterEach(() => {
+      stop();
+      jest.useRealTimers();
+    });
+
+    test('a route change that starts no API call loads in a frame, and its row comes after the screen\'s own', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      await pass(FRAME);
+      expect(loads()).toEqual([]);
+      await pass(QUIET);
+
+      expect(loads()).toEqual([FRAME]);
+      expect(rows()).toEqual(['/', '/apps', 'screenLoad']);
+      expect(sent(vitals()[0])).toEqual({ type: 'vitalEvent', time: vitals()[0].time.toISOString(), orderId: vitals()[0].orderId, name: 'screenLoad', value: FRAME });
+    });
+
+    test('the load lasts until every API call the route started is answered', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      void fetch('/api/apps');
+      void fetch('/api/account');
+      await pass(300);
+      await answer(0);
+      await pass(200);
+      expect(loads()).toEqual([]);
+      await answer(1);
+      await pass(QUIET - 1);
+      expect(loads()).toEqual([]);
+      await pass(1);
+
+      expect(loads()).toEqual([500]);
+    });
+
+    test('an XMLHttpRequest holds the load like a fetch', async () => {
+      capture();
+      const xhr = new XMLHttpRequest();
+
+      history.pushState({}, '', '/apps');
+      xhr.open('GET', '/api/apps');
+      xhr.send();
+      await pass(250);
+      xhr.dispatchEvent(new ProgressEvent('loadend'));
+      await pass(QUIET);
+
+      expect(loads()).toEqual([250]);
+    });
+
+    test('a call that starts within the quiet time after an answer is part of the load', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      void fetch('/api/apps');
+      await pass(200);
+      await answer(0);
+      await pass(QUIET - 10);
+      void fetch('/api/apps/42/stats');
+      await pass(210);
+      expect(loads()).toEqual([]);
+      await answer(1);
+      await pass(QUIET);
+
+      expect(loads()).toEqual([500]);
+    });
+
+    test('a call that starts after the quiet time is not part of the load', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      await pass(FRAME + QUIET);
+      void fetch('/api/poll');
+      await pass(2000);
+      await answer(0);
+      await pass(QUIET);
+
+      expect(loads()).toEqual([FRAME]);
+    });
+
+    test('a call still open from the screen before, and the SDK\'s own calls, do not hold the load', async () => {
+      capture();
+      void fetch('/api/from-the-screen-before');
+
+      history.pushState({}, '', '/apps');
+      void fetch(connectionClient.BASE_URL + 'sessions/uploadSavedData', { method: 'POST' });
+      await pass(FRAME + QUIET);
+
+      expect(loads()).toEqual([FRAME]);
+    });
+
+    test('the page\'s first screen sends no screen load', async () => {
+      capture();
+      void fetch('/api/apps');
+      await pass(300);
+      await answer(0);
+      await pass(QUIET);
+
+      expect(rows()).toEqual(['/']);
+    });
+
+    test('another route change first: nothing for the screen that was loading, and the new one is measured from its own change', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      void fetch('/api/apps');
+      await pass(400);
+      history.pushState({}, '', '/account');
+      await answer(0);
+      await pass(FRAME + QUIET);
+
+      expect(rows()).toEqual(['/', '/apps', '/account', 'screenLoad']);
+      expect(loads()).toEqual([FRAME]);
+    });
+
+    test('a route the app\'s mapper skips ends the load before it and has none of its own', async () => {
+      capture({ screenName: (path: string) => path === '/skipped' ? undefined : path });
+
+      history.pushState({}, '', '/apps');
+      history.pushState({}, '', '/skipped');
+      await pass(FRAME + QUIET);
+
+      expect(rows()).toEqual(['/', '/apps']);
+    });
+
+    test('a click first: nothing is sent, also when the click is on nothing the SDK records', async () => {
+      document.body.innerHTML = '<p>Some text</p>';
+      capture({ clicks: false });
+
+      history.pushState({}, '', '/apps');
+      void fetch('/api/apps');
+      await pass(50);
+      document.querySelector('p')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await answer(0);
+      await pass(1000);
+
+      expect(loads()).toEqual([]);
+    });
+
+    test('a click during the quiet time: nothing is sent', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      await pass(FRAME + QUIET - 1);
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await pass(1000);
+
+      expect(loads()).toEqual([]);
+    });
+
+    test('the tab hidden during the load: nothing is sent, also after it is back in front', async () => {
+      capture();
+      const visibility = jest.spyOn(document, 'visibilityState', 'get');
+
+      history.pushState({}, '', '/apps');
+      void fetch('/api/apps');
+      await pass(50);
+      visibility.mockReturnValue('hidden');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await pass(5000);
+      visibility.mockReturnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await answer(0);
+      await pass(1000);
+
+      expect(loads()).toEqual([]);
+    });
+
+    test('a route change in a hidden tab is a screen with no load', async () => {
+      capture();
+      jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+
+      history.pushState({}, '', '/apps');
+      await pass(1000);
+
+      expect(rows()).toEqual(['/', '/apps']);
+    });
+
+    test('a load of 30 seconds is sent, and a longer one is not', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      void fetch('/api/apps');
+      await pass(30000);
+      await answer(0);
+      await pass(QUIET);
+      history.pushState({}, '', '/account');
+      void fetch('/api/account');
+      await pass(30001);
+      await answer(1);
+      await pass(QUIET);
+
+      expect(loads()).toEqual([30000]);
+    });
+
+    test('routes: false measures no screen load', async () => {
+      capture({ routes: false });
+
+      history.pushState({}, '', '/apps');
+      await pass(FRAME + QUIET);
+
+      expect(captured).toEqual([]);
+    });
+
+    test('nothing is sent after the last subscriber leaves', async () => {
+      capture();
+
+      history.pushState({}, '', '/apps');
+      stop();
+      await pass(FRAME + QUIET);
+
+      expect(rows()).toEqual(['/', '/apps']);
     });
   });
 });

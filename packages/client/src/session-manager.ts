@@ -15,7 +15,8 @@ import {
   SDK_HEADER,
   PAUSE_HEADER,
   EVENT_KIND,
-  EventState
+  EventState,
+  LogType
 } from '@shipbook/core';
 import type {
   User,
@@ -159,8 +160,8 @@ class SessionManager {
       isBlocked: () => this.isBlocked(),
       isChosen: () => !!this.config.monitoring?.chosen,
       isLoggingIn: () => this.isInLoginRequest,
-      sendRequest: (url, body, method) =>
-        connectionClient.request(url, body, method as HttpMethod)
+      sendRequest: (url, body, method, keepalive) =>
+        connectionClient.request(url, body, method as HttpMethod, keepalive)
     });
     appenderFactory.register('SBCloudAppender', SBCloudAppender);
 
@@ -347,6 +348,11 @@ class SessionManager {
   // Every event of a client SDK passes here: the app's switches and the monitoring sample decide whether it is captured.
   pushEvent(event: BaseEvent, automatic = true): void {
     const { events, monitoring, eventLoggingDisabled } = this.config;
+    if (event.type === LogType.VitalEvent) {
+      // A vital is behind no switch: only an answer that the device is not chosen stops it.
+      if (monitoring?.chosen !== false) logManager.push(event);
+      return;
+    }
     // A config from before the switches has one flag, and it stops automatic capture only.
     const captured = monitoring?.chosen
       || (events ? events[EVENT_KIND[event.type]!] === EventState.On : !automatic || !eventLoggingDisabled);

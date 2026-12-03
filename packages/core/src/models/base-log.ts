@@ -6,7 +6,8 @@ export enum LogType {
   RequestEvent = 'requestEvent',
   ActionEvent = 'actionEvent',
   CustomEvent = 'customEvent',
-  TimeEvent = 'timeEvent'
+  TimeEvent = 'timeEvent',
+  VitalEvent = 'vitalEvent'
 }
 
 /**

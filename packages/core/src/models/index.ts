@@ -7,6 +7,7 @@ export { default as RequestEvent, RequestEventPhase, RequestKind, RequestOutcome
 export { default as ActionEvent } from './action-event';
 export { default as CustomEvent } from './custom-event';
 export { default as TimeEvent } from './time-event';
+export { default as VitalEvent, VitalName } from './vital-event';
 export { default as Message } from './message';
 export { default as Exception, StackTraceElement } from './exception';
 export { Severity, SeverityUtil } from './severity';
