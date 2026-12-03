@@ -51,7 +51,9 @@ export interface SBCloudAppenderDeps {
   getUser: () => User | undefined;
   isPaused: () => boolean;
   isBlocked: () => boolean;
-  sendRequest: (url: string, body: object, method: string) => Promise<Response>;
+  isChosen: () => boolean;
+  isLoggingIn: () => boolean;
+  sendRequest: (url: string, body: object, method: string, keepalive?: boolean) => Promise<Response>;
 }
 
 export default class SBCloudAppender implements BaseAppender {
@@ -83,7 +85,9 @@ export default class SBCloudAppender implements BaseAppender {
     // Subscribe to background events for flushing
     this.unsubscribeBackground = this.deps.eventManager.onBackground(async () => {
       InnerLog.d('Entered background');
+      const sent = this.sendWaitingEvents();
       await this.send();
+      await sent;
     });
 
     SBCloudAppender.started = true;
@@ -119,8 +123,9 @@ export default class SBCloudAppender implements BaseAppender {
     }
   }
 
-  private connected(): void {
+  private async connected(): Promise<void> {
     InnerLog.i('Connected!');
+    if (!this.holdsEvents()) await this.saveWaitingEvents();
     this.send();
   }
 
@@ -175,9 +180,46 @@ export default class SBCloudAppender implements BaseAppender {
 
   private async pushEvent(event: BaseEvent): Promise<void> {
     this.flushQueue.push(event);
-    if (this.flushQueue.length > this.flushSize) {
-      this.flushQueue.shift();
+    // A hidden page may be gone before a save ends, so the upload that "hidden" starts gets this task to take the event from memory.
+    if (this.deps.eventManager.getCurrentState?.() === 'background') await new Promise(resolve => setTimeout(resolve));
+    if (this.holdsEvents()) {
+      if (this.flushQueue.length > this.flushSize) {
+        this.flushQueue.shift();
+      }
+      return;
     }
+
+    await this.saveWaitingEvents();
+    this.createTimer();
+  }
+
+  // Saved before the login answers, an event would be uploaded with the login and become a session of its own.
+  private holdsEvents(): boolean {
+    return this.deps.isLoggingIn() || (this.flushSeverity !== Severity.Verbose && !this.deps.isChosen());
+  }
+
+  // The logs in the flush queue keep waiting for one at the flush severity; only its events are saved.
+  private async saveWaitingEvents(): Promise<void> {
+    const events = this.flushQueue.filter(log => log.type !== LogType.Message);
+    if (!events.length) return;
+    this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
+    await this.saveToStorage(events);
+  }
+
+  // The request leaves before the first await and outlives its page; storage could not be read or written in time.
+  private async sendWaitingEvents(): Promise<void> {
+    const token = this.deps.getToken();
+    if (!token || this.deps.isBlocked() || this.holdsEvents()) return;
+    const events = this.flushQueue.filter(log => log.type !== LogType.Message);
+    if (!events.length) return;
+    this.flushQueue = this.flushQueue.filter(log => log.type === LogType.Message);
+
+    const taken = await this.deps.sendRequest('sessions/uploadSavedData', [{ token, logs: events }], 'POST', true)
+      .then(resp => resp.ok, () => false);
+    if (taken) return;
+    // Not taken, or too large for the browser to keep alive: the next upload carries them.
+    await this.saveToStorage(events);
+    this.createTimer();
   }
 
   flush(): void {
@@ -196,8 +238,9 @@ export default class SBCloudAppender implements BaseAppender {
     if (this.deps.isBlocked() || !this.deps.getToken()) return;
 
     try {
-      const storageData = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
+      // Before the read, so what is saved during it starts a batch of its own and keeps its session.
       this.hasLog = false;
+      const storageData = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
       const sessionsData = await this.loadSessionData(storageData);
       if (sessionsData.length === 0) return;
 
@@ -247,9 +290,12 @@ export default class SBCloudAppender implements BaseAppender {
           break;
 
         case LogType.Exception: {
-          const { name, reason, stack } = data.data as { name: string; reason: string; stack: string };
-          const exception = await new Exception(name, reason, stack).getObj();
-          sessionData?.logs.push(exception);
+          const stored = data.data as Exception;
+          const exception = new Exception(stored.name, stored.reason, stored.stack);
+          // It happened when it was stored, not now that it is read back for the upload.
+          exception.time = new Date(stored.time);
+          exception.orderId = stored.orderId;
+          sessionData?.logs.push(await exception.getObj());
           break;
         }
 

@@ -48,6 +48,7 @@ try {
 - **Offline Support** - Logs are queued and sent when connectivity is restored
 - **Dynamic Configuration** - Change log levels remotely without redeploying
 - **User Identification** - Associate logs with specific users
+- **Events** - Screens, clicks and API calls captured by themselves, and your own events with `Shipbook.event()`
 
 ## Configuration
 
@@ -72,8 +73,46 @@ Shipbook.registerUser(
 
 ### Screen/Page Tracking
 
+Route changes are captured as screens by themselves (see Automatic capture). To name a screen yourself:
+
 ```typescript
 Shipbook.screen('HomePage');
+```
+
+### Your own events
+
+```typescript
+// Something the user did or that happened: a name, up to 20 attributes, and a number to sum
+Shipbook.event('purchase', { plan: 'pro', seats: 3 }, 49.5);
+
+// How long something took
+const stop = Shipbook.time('search.latency', { filters: 2 });
+await runSearch();
+stop();
+
+// The same around a promise or a function; the result is passed through
+const logs = await Shipbook.measure('load.logs', () => api.getLogs());
+```
+
+A name is cut at 64 characters and a string value at 128. An attribute is a string, a number or a boolean under a key of up to 64 characters; anything else is dropped. Don't put personal data in them.
+
+### Automatic capture
+
+The SDK captures three kinds of event by itself:
+
+- **Routes** as screens: the path, with id-like segments collapsed (`/apps/42/logs` is `/apps/{id}/logs`). The query string and the hash are not read.
+- **Clicks** on links, buttons, form controls and ARIA widgets: the element (`button#save`) and its name, which is its `data-shipbook` attribute, else its `aria-label`, else its text cut at 40 characters. What a user types or chooses is never read. Add `data-shipbook="a-stable-name"` to name a control, or to capture a click on an element that is none of these.
+- **API calls** made with `fetch` and `XMLHttpRequest`: the method, the path without its query string and with ids collapsed (with the origin for another host), the status and the duration. Request and response bodies and headers are never read.
+
+Which of these kinds your app keeps in its logs is set per app in the Shipbook console, not in code. Routes and clicks can also be turned off in code, and screens can be named:
+
+```typescript
+Shipbook.start('YOUR_APP_ID', 'YOUR_APP_KEY', {
+  autoCapture: {
+    clicks: false,
+    screenName: path => path.startsWith('/apps/') ? 'App' : path // return undefined to skip a route
+  }
+});
 ```
 
 ## Framework Integration
