@@ -2,6 +2,8 @@ import type { IEventManager, AppState } from '@shipbook/core';
 import { untilDoneOrTimeout } from '../utils/before-exit';
 
 const EXIT_SIGNALS = ['SIGTERM', 'SIGINT'] as const;
+// An upload started on beforeExit makes Node emit it again: the second run sends what was logged meanwhile, and a failing upload stops there.
+const MAX_BEFORE_EXIT_RUNS = 2;
 
 /**
  * Node.js event manager adapter using process events.
@@ -14,7 +16,12 @@ class NodeEventManager implements IEventManager {
   private foregroundCallbacks: Array<() => void> = [];
   private stateChangeCallbacks: Array<(state: AppState) => void> = [];
   private signalHandlers = new Map<NodeJS.Signals, () => void>();
-  private beforeExitHandler = () => { this.runBackground(); };
+  private beforeExitRuns = 0;
+  private beforeExitHandler = () => {
+    if (this.beforeExitRuns >= MAX_BEFORE_EXIT_RUNS) return;
+    this.beforeExitRuns++;
+    this.runBackground();
+  };
 
   private runBackground(): Promise<void[]> {
     this.stateChangeCallbacks.forEach(cb => cb('background'));
@@ -35,6 +42,7 @@ class NodeEventManager implements IEventManager {
       this.signalHandlers.set(signal, handler);
       process.on(signal, handler);
     }
+    this.beforeExitRuns = 0;
     process.on('beforeExit', this.beforeExitHandler);
   }
 

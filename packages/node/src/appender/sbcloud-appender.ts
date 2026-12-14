@@ -4,6 +4,7 @@ import { PLATFORM_VERSION } from '../generated/version';
 import { requestContext } from '../context/request-context';
 import { storage } from '../adapters/storage';
 import { authManager } from '../auth/auth-manager';
+import { setUnrefTimeout } from '../utils/before-exit';
 import { randomUUID } from 'crypto';
 import * as os from 'os';
 
@@ -170,7 +171,7 @@ export class SBCloudAppender implements BaseAppender {
   private createTimer(): void {
     if (this.timer) return;
     const wait = this.heldUntil ? Math.max(this.heldUntil - Date.now(), 0) : this.maxTime * 1000;
-    this.timer = setTimeout(() => {
+    this.timer = setUnrefTimeout(() => {
       this.timer = undefined;
       this.send();
     }, wait);

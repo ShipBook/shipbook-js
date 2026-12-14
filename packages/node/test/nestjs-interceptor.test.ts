@@ -64,6 +64,23 @@ describe('Nest Interceptor', () => {
     expect(pushed[1].requestId).toBe(pushed[0].requestId);
   });
 
+  it('ends a request whose client disconnected, in the same request', () => {
+    const pushed: { event: RequestEvent; requestId?: string }[] = [];
+    const pushSpy = jest.spyOn(logManager, 'push').mockImplementation((log) => {
+      pushed.push({ event: log as RequestEvent, requestId: requestContext.get()?.requestId });
+    });
+    const res = mockResponse();
+    createNestInterceptor().intercept(contextFor({ headers: {}, method: 'GET', path: '/api/rates' }, res), next)
+      .subscribe(() => {});
+    res.trigger('close');
+    pushSpy.mockRestore();
+
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1].event).toMatchObject({ event: RequestEventPhase.End, route: '/api/rates', outcome: RequestOutcome.Cancelled });
+    expect(pushed[1].event.status).toBeUndefined();
+    expect(pushed[1].requestId).toBe(pushed[0].requestId);
+  });
+
   // Fastify's reply has no on(); the Node response is reply.raw. Its request has no path, but url and routeOptions.url.
   it('tracks requests when Nest runs on Fastify', () => {
     const pushed: RequestEvent[] = [];

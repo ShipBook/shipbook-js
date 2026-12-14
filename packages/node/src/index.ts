@@ -11,6 +11,7 @@ import { requestContext } from './context/request-context';
 import type { JobContextOptions } from './context/request-context';
 import { runInRequest } from './middleware/request-events';
 import { instrumentMcpTransport } from './mcp/mcp-transport';
+import { setUnrefTimeout } from './utils/before-exit';
 
 const DEFAULT_CONFIG_REFRESH_INTERVAL = 300; // 5 minutes in seconds
 
@@ -99,7 +100,7 @@ class ShipbookNode {
     if (this.configRefreshTimer) {
       clearTimeout(this.configRefreshTimer);
     }
-    this.configRefreshTimer = setTimeout(() => this.refreshConfig(), this.configRefreshInterval * 1000);
+    this.configRefreshTimer = setUnrefTimeout(() => this.refreshConfig(), this.configRefreshInterval * 1000);
   }
 
   private async refreshConfig(): Promise<void> {
@@ -178,6 +179,8 @@ class ShipbookNode {
     exceptionHandler.stop();
     this.unsubscribeBackground?.();
     this.unsubscribeBackground = undefined;
+    // server.close()'s callback runs an event-loop turn before the last connection's 'close', which ends a request cancelled on it.
+    await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
     await logManager.flush();
     authManager.destroy();
   }

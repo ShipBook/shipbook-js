@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+### Added
+- `RequestOutcome.Cancelled`: the connection closed before the response was complete. `@shipbook/node` writes it.
+
 ## 2.6.0
 ### Added
 - `APP_ID_HEADER`, `SDK_HEADER`, `PAUSE_HEADER`, and an optional `controlPlane` hook on `connectionClient.setDeps` (`getHeaders`, `isBlocked`, `onResponse`). The client SDKs use it to identify themselves and honor the server's pause and busy answers. `@shipbook/node` doesn't use it.
