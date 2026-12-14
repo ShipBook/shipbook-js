@@ -1,7 +1,8 @@
 import { InnerLog, Log, logManager } from '@shipbook/core';
 import type { PlatformAdapters } from '@shipbook/core';
 import { connectionClient } from '@shipbook/core';
-import { ScreenEvent, Message } from '@shipbook/core';
+import { ScreenEvent, CustomEvent, TimeEvent, Message } from '@shipbook/core';
+import type { Attributes } from '@shipbook/core';
 import sessionManager from './session-manager';
 import type { LoginOptions } from './models';
 
@@ -115,8 +116,52 @@ export default class Shipbook {
    * @param name The screen name
    */
   static screen(name: string): void {
-    const event = new ScreenEvent(name);
-    logManager.push(event);
+    sessionManager.pushEvent(new ScreenEvent(name), false);
+  }
+
+  /**
+   * Log an event of your own: something the user did or that happened in the app
+   *
+   * @param name The event name (up to 64 characters)
+   * @param attributes Up to 20 facts about it, under keys of up to 64 characters; strings are cut at 128 characters
+   * @param value A number to sum over the events, such as a price
+   */
+  static event(name: string, attributes?: Attributes, value?: number): void {
+    sessionManager.pushEvent(new CustomEvent(name, attributes, value), false);
+  }
+
+  /**
+   * Start timing something; call the returned function when it ends to log how long it took
+   *
+   * @param name The name of what is timed (up to 64 characters)
+   * @param attributes Up to 20 facts about it, under keys of up to 64 characters; strings are cut at 128 characters
+   * @returns A function that stops the clock and logs the time event
+   */
+  static time(name: string, attributes?: Attributes): () => void {
+    const start = Date.now();
+    return () => sessionManager.pushEvent(new TimeEvent(name, Date.now() - start, attributes), false);
+  }
+
+  /**
+   * Log how long a promise takes to settle or a function takes to run; the result is passed through
+   *
+   * @param name The name of what is timed (up to 64 characters)
+   * @param promiseOrFn A promise, or a function that is called at once and may return one
+   */
+  static measure<T>(name: string, promiseOrFn: Promise<T> | (() => Promise<T>)): Promise<T>;
+  static measure<T>(name: string, fn: () => T): T;
+  static measure<T>(name: string, promiseOrFn: Promise<T> | (() => T | Promise<T>)): T | Promise<T> {
+    const stop = Shipbook.time(name);
+    let result: T | Promise<T>;
+    try {
+      result = typeof promiseOrFn === 'function' ? promiseOrFn() : promiseOrFn;
+    } catch (error) {
+      stop();
+      throw error;
+    }
+    if (result instanceof Promise) result.then(stop, stop);
+    else stop();
+    return result;
   }
 
   /**

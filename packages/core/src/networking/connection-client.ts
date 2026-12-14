@@ -33,7 +33,7 @@ class ConnectionClient {
     this.controlPlane = options.controlPlane;
   }
 
-  async request(url: string, body?: object, method?: HttpMethod): Promise<Response> {
+  async request(url: string, body?: object | string, method?: HttpMethod, keepalive?: boolean): Promise<Response> {
     if (this.controlPlane?.isBlocked()) return new Response(null, { status: 429 });
 
     const headers: Headers = new Headers({
@@ -49,11 +49,16 @@ class ConnectionClient {
     const init: RequestInit = { headers };
 
     if (body) {
-      init.body = JSON.stringify(body);
+      init.body = typeof body === 'string' ? body : JSON.stringify(body);
     }
 
     if (method) {
       init.method = method;
+    }
+
+    // The browser finishes the request even when its page closes; it refuses one whose body is over 64 KiB.
+    if (keepalive) {
+      init.keepalive = true;
     }
 
     let resp = await fetch(this.BASE_URL + url, init);
@@ -64,7 +69,7 @@ class ConnectionClient {
       if (!await this.refreshTokenFn()) {
         return resp;
       }
-      resp = await this.request(url, body, method);
+      resp = await this.request(url, body, method, keepalive);
     }
 
     return resp;

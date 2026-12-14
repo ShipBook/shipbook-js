@@ -27,4 +27,31 @@ describe('connectionClient without a control plane (the server SDKs)', () => {
     expect(headers.has(APP_ID_HEADER)).toBe(false);
     expect(headers.has(SDK_HEADER)).toBe(false);
   });
+
+  test('a body that is already text is sent as it is, and keepalive only when the caller asks for it', async () => {
+    connectionClient.setDeps({ getToken: () => 'token', refreshToken: async () => false });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(''));
+
+    await connectionClient.request('sessions/uploadSavedData', '[{"logs":[]}]', HttpMethod.POST, true);
+    await connectionClient.request('sessions/ingest', { sessions: [] }, HttpMethod.POST);
+
+    expect(fetchSpy.mock.calls.map(([, init]) => ({ body: init!.body, keepalive: init!.keepalive }))).toEqual([
+      { body: '[{"logs":[]}]', keepalive: true },
+      { body: '{"sessions":[]}', keepalive: undefined }
+    ]);
+  });
+
+  test('a request sent again after a token refresh keeps its keepalive', async () => {
+    let token = 'expired';
+    connectionClient.setDeps({ getToken: () => token, refreshToken: async () => { token = 'fresh'; return true; } });
+    const fetchSpy = jest.spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => new Response('', { status: 401, statusText: 'TokenExpired' }))
+      .mockImplementationOnce(async () => new Response(''));
+
+    const resp = await connectionClient.request('sessions/uploadSavedData', '[]', HttpMethod.POST, true);
+
+    expect(resp.ok).toBe(true);
+    expect(fetchSpy.mock.calls.map(([, init]) => init!.keepalive)).toEqual([true, true]);
+    expect((fetchSpy.mock.calls[1][1]!.headers as Headers).get('Authorization')).toBe('Bearer fresh');
+  });
 });

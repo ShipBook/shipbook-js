@@ -32,6 +32,7 @@ export {
   Severity,
   SeverityUtil,
   type User,
+  type Attributes,
   type IStorage,
   type IPlatform,
   type IEventManager,

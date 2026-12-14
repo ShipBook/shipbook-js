@@ -15,4 +15,5 @@ export interface LoginResponse {
  */
 export interface RefreshTokenResponse {
   token: string;
+  config?: ConfigResponse; // absent from a server that predates it
 }
