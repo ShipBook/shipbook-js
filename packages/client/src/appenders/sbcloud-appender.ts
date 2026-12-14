@@ -193,6 +193,9 @@ export default class SBCloudAppender implements BaseAppender {
       this.timer = undefined;
     }
 
+    // Also runs a login that is due; its Connected event sends what is saved.
+    if (this.deps.isPaused()) return;
+
     if (this.deps.isBlocked() || !this.deps.getToken()) return;
 
     try {
