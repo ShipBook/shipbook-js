@@ -11,6 +11,9 @@ Shipbook.init({
   platformVersion: PLATFORM_VERSION
 });
 
+// A server renders for many users and has no browser session of its own: the same call on the page starts it.
+if (typeof document === 'undefined') Shipbook.start = async () => undefined;
+
 // Re-export Shipbook as default and named export
 export default Shipbook;
 export { Shipbook };

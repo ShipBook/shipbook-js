@@ -15,6 +15,9 @@ class BrowserEventManager implements IEventManager {
   }
 
   private setupListeners(): void {
+    // A server imports the SDK too, to render the page.
+    if (typeof document === 'undefined') return;
+
     // Visibility change handler
     this.visibilityHandler = () => {
       const isVisible = document.visibilityState === 'visible';
