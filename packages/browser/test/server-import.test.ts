@@ -25,6 +25,7 @@ describe('import where there is no page', () => {
     setGlobal('navigator', navigator);
     delete globals.document;
     delete globals.window;
+    delete globals.localStorage;
     jest.restoreAllMocks();
   });
 
@@ -76,6 +77,9 @@ describe('import where there is no page', () => {
     setGlobal('document', document);
     setGlobal('window', window);
     setGlobal('navigator', { userAgent: 'Chrome', language: 'en-US' });
+    // Event capture is off, so this small stand-in for a page is enough to log in.
+    const config = JSON.stringify({ appenders: [], loggers: [], eventLoggingDisabled: true });
+    setGlobal('localStorage', { getItem: (key: string) => key === 'config' ? config : null, setItem() {}, removeItem() {} });
 
     const { Shipbook } = await importBrowser();
     await Shipbook.start('app', 'key');
