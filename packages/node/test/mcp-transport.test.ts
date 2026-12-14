@@ -1,6 +1,8 @@
+import { EventEmitter } from 'events';
+import type { ServerResponse } from 'http';
 import { logManager, RequestEvent, RequestEventPhase, RequestKind, RequestOutcome, BaseLog } from '@shipbook/core';
 import { instrumentMcpTransport } from '../src/mcp/mcp-transport';
-import { runInRequest } from '../src/middleware/request-events';
+import { runInRequest, trackRequest } from '../src/middleware/request-events';
 import { requestContext } from '../src/context/request-context';
 
 // Shaped like @modelcontextprotocol/sdk 1.26's JSONRPCMessage and Transport (generic onmessage included), so this also checks assignability.
@@ -21,6 +23,20 @@ class StdioServerTransport {
   async close() { this.onclose?.(); }
   async send(message: JSONRPCMessage, _options?: { relatedRequestId?: string | number }) { this.sent.push(message); }
   receive(message: JSONRPCMessage) { this.onmessage?.(message); }
+}
+
+// As the SDK's StreamableHTTPServerTransport: the handlers are prototype accessors that forward to an inner transport, the one that reads them.
+class StreamableHTTPServerTransport {
+  inner = new StdioServerTransport();
+  get sessionId() { return this.inner.sessionId; }
+  set onclose(handler: (() => void) | undefined) { this.inner.onclose = handler; }
+  get onclose() { return this.inner.onclose; }
+  set onmessage(handler: ((message: JSONRPCMessage, extra?: { authInfo?: unknown }) => void) | undefined) { this.inner.onmessage = handler; }
+  get onmessage() { return this.inner.onmessage; }
+  async start() {}
+  async close() { return this.inner.close(); }
+  async send(message: JSONRPCMessage, options?: { relatedRequestId?: string | number }) { return this.inner.send(message, options); }
+  async handleRequest(message: JSONRPCMessage) { this.inner.receive(message); }
 }
 
 describe('MCP transport', () => {
@@ -135,6 +151,83 @@ describe('MCP transport', () => {
     await transport.close();
 
     expect(ends().map(p => (p.log as RequestEvent).outcome)).toEqual([RequestOutcome.Cancelled]);
+  });
+
+  it('opens one request for a call that also reaches a handler set before the MCP Protocol connected', async () => {
+    const raw = new StdioServerTransport();
+    const calls: string[] = [];
+    raw.onmessage = () => { calls.push('app'); };
+    const transport = instrumentMcpTransport(raw);
+    const previous = transport.onmessage;
+    transport.onmessage = (message) => { previous?.(message); calls.push('protocol'); };
+    transport.receive({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    await transport.send({ jsonrpc: '2.0', id: 1, result: {} });
+
+    expect(calls).toEqual(['app', 'protocol']);
+    expect(pushed.map(p => (p.log as RequestEvent).event)).toEqual([RequestEventPhase.Start, RequestEventPhase.End]);
+  });
+
+  describe('whose handlers are accessors (Streamable HTTP)', () => {
+    const call: JSONRPCMessage = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get-logs' } };
+
+    function connectHttp() {
+      const transport = instrumentMcpTransport(new StreamableHTTPServerTransport());
+      const handled: { requestId?: string }[] = [];
+      transport.onmessage = () => { handled.push({ requestId: requestContext.get()?.requestId }); };
+      return { transport, handled };
+    }
+
+    it('delivers each call to the server and records it', async () => {
+      const { transport, handled } = connectHttp();
+      await transport.handleRequest(call);
+      await transport.send({ jsonrpc: '2.0', id: 1, result: {} });
+
+      expect(handled).toEqual([{ requestId: pushed[0].requestId }]);
+      expect(handled[0].requestId).toBeDefined();
+      expect(pushed.map(p => (p.log as RequestEvent).event)).toEqual([RequestEventPhase.Start, RequestEventPhase.End]);
+      expect(pushed[1].log).toMatchObject({ kind: RequestKind.Rpc, operation: 'tools/call get-logs', outcome: RequestOutcome.Ok });
+      expect(transport.inner.sent).toHaveLength(1);
+    });
+
+    it('ends open calls when it closes, and calls the close handler once', async () => {
+      const { transport } = connectHttp();
+      const closed = jest.fn();
+      const previous = transport.onclose;
+      transport.onclose = () => { previous?.(); closed(); };
+      await transport.handleRequest(call);
+      await transport.close();
+
+      expect(ends().map(p => (p.log as RequestEvent).outcome)).toEqual([RequestOutcome.Cancelled]);
+      expect(closed).toHaveBeenCalledTimes(1);
+    });
+
+    // As the Express middleware and the Nest interceptor do around the route.
+    function inHttpRequest(fn: () => void) {
+      const ctx = { sessionId: 'http-session', requestId: 'http-request', startTime: new Date() };
+      requestContext.enter(ctx, () => {
+        const start = new RequestEvent(RequestEventPhase.Start, RequestKind.Http, 'POST', '/mcp');
+        trackRequest(ctx, new EventEmitter() as ServerResponse, start, () => '/mcp', () => call);
+        fn();
+      });
+    }
+
+    it('leaves a call to the HTTP request that already records it', async () => {
+      const { transport, handled } = connectHttp();
+      inHttpRequest(() => transport.handleRequest(call));
+      await transport.send({ jsonrpc: '2.0', id: 1, result: {} });
+
+      expect(handled).toEqual([{ requestId: 'http-request' }]);
+      expect(pushed.map(p => (p.log as RequestEvent).kind)).toEqual([RequestKind.Http]);
+    });
+
+    it('still records a call of an SSE transport, whose HTTP request ends before the call does', async () => {
+      const { transport } = connect();
+      inHttpRequest(() => transport.receive(call));
+      await transport.send({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Invalid params' } });
+
+      expect(ends()).toHaveLength(1);
+      expect(ends()[0].log).toMatchObject({ kind: RequestKind.Rpc, outcome: RequestOutcome.Error, errorCode: -32602 });
+    });
   });
 });
 

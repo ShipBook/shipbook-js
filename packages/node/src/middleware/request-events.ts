@@ -14,8 +14,16 @@ export function jsonRpcOperation(body: unknown) {
   return operations.length ? operations.join(', ') : undefined;
 }
 
+const httpRequests = new WeakSet<RequestContext>();
+
+// Whether the context is one the Express middleware or Nest interceptor records.
+export function isHttpRequest(ctx?: RequestContext) {
+  return ctx !== undefined && httpRequests.has(ctx);
+}
+
 // Call inside the request's context with its start; 'finish' and 'close' fire outside it (re-entered for the end), and routing and body parsing may only be done by then.
 export function trackRequest(ctx: RequestContext, res: ServerResponse, start: RequestEvent, route: () => string, body: () => unknown) {
+  httpRequests.add(ctx);
   logManager.push(start);
   let ended = false;
   const end = (completed: RequestOutcome) => {
