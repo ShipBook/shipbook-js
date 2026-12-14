@@ -18,7 +18,7 @@ export enum RequestKind {
 export enum RequestOutcome {
   Ok = 'ok',
   Error = 'error',
-  Cancelled = 'cancelled'  // the connection closed before the response was complete
+  Cancelled = 'cancelled'  // the client cancelled it, or its connection closed, before the response was complete
 }
 
 // Two write-once events per backend request; the server turns them into one request record, so the end repeats everything.
