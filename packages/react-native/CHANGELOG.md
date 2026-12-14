@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 - New `Shipbook.registerAppender(type, appenderClass)`. Register your own appender class before `start()`, name its type in the app's Custom configuration in the Shipbook console, and it receives your logs as well. The `BaseAppender`, `BaseLog`, `Message` and `ConfigResponse` types are exported for writing one in TypeScript.
+- Requires `@shipbook/client` 2.1.0.
 
 ## 2.0.1
 - Render errors are now recorded. On React Native 0.78 and later (React 19), an error thrown while rendering went straight to React Native's exception manager and crashed a release build without a Shipbook exception. Shipbook now records it: fatal when nothing caught it, non-fatal when an error boundary did, with the component stack added to the stack trace.

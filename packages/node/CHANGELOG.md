@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.0
 ### Added
 - New `Shipbook.registerAppender(type, appenderClass)`. Register your own appender class before `start()`, name its type in the app's Custom configuration in the Shipbook console, and it receives your logs as well. The `BaseAppender`, `BaseLog`, `Message` and `ConfigResponse` types are exported for writing one in TypeScript.
 
@@ -10,6 +10,9 @@
 - The same for calls on an MCP transport wrapped with `Shipbook.mcpTransport()`: a call the client cancels, or one still open when the connection closes, now ends as `cancelled`.
 - An MCP server over Streamable HTTP answers again when its transport is wrapped with `Shipbook.mcpTransport()`. Before, no call reached it and every client timed out. If you also use `expressMiddleware()` or `nestjsInterceptor()`, each call is still logged once.
 - `import Shipbook from '@shipbook/node'` works in ES module projects (`"type": "module"` in package.json, or a `.mjs` file). The default import was the wrong object there, and the app stopped with `Shipbook.start is not a function`. `import { Shipbook } from '@shipbook/node'` worked before and still does.
+
+### Changed
+- Requires `@shipbook/core` 2.7.0.
 
 ## 1.7.2
 ### Fixed

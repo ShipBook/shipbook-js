@@ -1,6 +1,6 @@
 {
   "name": "@shipbook/node",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "description": "Shipbook SDK for Node.js - Remote logging and error tracking for servers and serverless",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -47,7 +47,7 @@
     "node": ">=14.0.0"
   },
   "dependencies": {
-    "@shipbook/core": "^2.5.0"
+    "@shipbook/core": "^2.7.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

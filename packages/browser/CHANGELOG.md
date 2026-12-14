@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 - `@shipbook/browser` can be imported on a server, so a Next.js app can use it in an ordinary `'use client'` component. Before, the import stopped `next build` with `ReferenceError: document is not defined`. On the server, logs go only to the server's console and `Shipbook.start` does nothing; the session starts when the page runs in the browser.
 - `import Shipbook from '@shipbook/browser'` works in new Vite 8 projects. In a project with `"type": "module"` in its package.json (every new Vite project), the default import was the wrong object under Vite 8 and webpack 5, and the app stopped with `Shipbook.start is not a function`. `import { Shipbook } from '@shipbook/browser'` worked before and still does.
 - New `Shipbook.registerAppender(type, appenderClass)`. Register your own appender class before `start()`, name its type in the app's Custom configuration in the Shipbook console, and it receives your logs as well. The `BaseAppender`, `BaseLog`, `Message` and `ConfigResponse` types are exported for writing one in TypeScript.
+- Requires `@shipbook/client` 2.1.0.
 
 ## 2.0.0
 - Upgrade to get an SDK that follows the Shipbook server: it stops sending when the server refuses your app or is busy, and calling `Shipbook.start` again costs nothing.
