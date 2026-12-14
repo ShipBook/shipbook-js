@@ -499,6 +499,100 @@ describe('SDK control plane', () => {
     });
   });
 
+  describe('a login that failed for a reason that may pass', () => {
+    const MAX_TIME = 5 * 1000;
+    const failures: [string, () => Promise<Response>][] = [
+      ['answered 500', async () => rejected(500)],
+      ['failed with a network error', async () => { throw new TypeError('Failed to fetch'); }]
+    ];
+    const logins = () => requestedPaths().filter(path => path === 'auth/loginSdk').length;
+    // Moves the clock and the cloud appender's timer, which fires every maxTime while logs are saved.
+    const wait = async (ms: number) => {
+      now += ms;
+      jest.advanceTimersByTime(ms);
+      await settle();
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask', 'Date'] });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    test.each(failures)('at start, %s: the cloud appender\'s timer logs in again and the logs are uploaded', async (_name, failure) => {
+      fetchSpy.mockImplementationOnce(failure);
+
+      expect(await Shipbook.start('app1', 'key1')).toBeUndefined();
+      const log = Shipbook.getLogger('test');
+      log.e('first');
+      await settle();
+      log.e('second');
+      await settle();
+      expect(logins()).toBe(1);
+
+      await wait(MAX_TIME);
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/loginSdk', 'sessions/uploadSavedData']);
+      expect(uploadedMessages()).toEqual(['first', 'second']);
+      expect(sessionManager.token).toBe('token');
+    });
+
+    test.each(failures)('%s for minutes: one login per maxTime while logs are written, not one per log', async (_name, failure) => {
+      fetchSpy.mockImplementation(failure);
+      await Shipbook.start('app1', 'key1');
+      const log = Shipbook.getLogger('test');
+
+      for (let second = 0; second < 60; second++) {
+        log.e(`at ${second}s`);
+        log.e(`also at ${second}s`);
+        await settle();
+        await wait(1000);
+      }
+      expect(logins()).toBe(1 + 60 * 1000 / MAX_TIME);
+
+      fetchSpy.mockImplementation(async () => loginOk());
+      log.e('after the outage');
+      await settle();
+      await wait(MAX_TIME);
+
+      expect(logins()).toBe(2 + 60 * 1000 / MAX_TIME);
+      expect(uploadedMessages()).toHaveLength(121);
+      expect(uploadedMessages().slice(-2)).toEqual(['also at 59s', 'after the outage']);
+    });
+
+    test('while no log is written nothing logs in', async () => {
+      fetchSpy.mockImplementation(async () => rejected(500));
+      await Shipbook.start('app1', 'key1');
+      Shipbook.getLogger('test').e('only');
+      await settle();
+
+      await wait(MAX_TIME);
+      await wait(10 * MAX_TIME);
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'auth/loginSdk']);
+      expect(storedMessages()).toEqual(['only']);
+    });
+
+    test.each([401, 404])('a login answered %i is not tried again', async status => {
+      fetchSpy.mockImplementation(async () => rejected(status));
+      await Shipbook.start('app1', 'key1');
+      const log = Shipbook.getLogger('test');
+
+      log.e('kept');
+      await settle();
+      await wait(MAX_TIME);
+      log.e('kept too');
+      await settle();
+      await wait(MAX_TIME);
+      Shipbook.flush();
+      await settle();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk']);
+    });
+  });
+
   describe('logout', () => {
     test('starts a new session, but not while paused', async () => {
       await Shipbook.start('app1', 'key1');
