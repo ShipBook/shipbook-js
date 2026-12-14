@@ -4,8 +4,24 @@
   "description": "Shipbook SDK for Node.js - Remote logging and error tracking for servers and serverless",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.mts",
+        "default": "./index.mjs"
+      },
+      "default": {
+        "types": "./lib/index.d.ts",
+        "default": "./lib/index.js"
+      }
+    },
+    "./lib/*": "./lib/*",
+    "./package.json": "./package.json"
+  },
   "files": [
-    "lib/**/*"
+    "lib/**/*",
+    "index.mjs",
+    "index.d.mts"
   ],
   "scripts": {
     "build": "node ../../scripts/inject-version.js node && tsc -b",
