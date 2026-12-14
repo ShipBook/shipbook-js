@@ -11,7 +11,7 @@ npm install @shipbook/node
 ## Quick Start
 
 ```typescript
-import Shipbook from '@shipbook/node';
+import { Shipbook } from '@shipbook/node';
 
 // Initialize Shipbook (do this once at app startup)
 await Shipbook.start('YOUR_APP_ID', 'YOUR_APP_KEY');
@@ -85,7 +85,7 @@ The only required field is `userId`; `userName`, `fullName`, `email`, `phoneNumb
 
 ```typescript
 import express from 'express';
-import Shipbook from '@shipbook/node';
+import { Shipbook } from '@shipbook/node';
 
 const app = express();
 app.use(Shipbook.expressMiddleware()); // groups each request's logs, with its user
@@ -108,7 +108,7 @@ app.get('/', (req, res) => {
 
 ```typescript
 // main.ts
-import Shipbook from '@shipbook/node';
+import { Shipbook } from '@shipbook/node';
 
 async function bootstrap() {
   await Shipbook.start('YOUR_APP_ID', 'YOUR_APP_KEY');
@@ -122,7 +122,7 @@ bootstrap();
 ### AWS Lambda / Serverless
 
 ```typescript
-import Shipbook from '@shipbook/node';
+import { Shipbook } from '@shipbook/node';
 
 const log = Shipbook.getLogger('LambdaHandler');
 
@@ -144,7 +144,7 @@ export const handler = async (event: any) => {
 Use `runInContext` to group logs from background jobs into separate sessions. Each job run gets a unique session ID.
 
 ```typescript
-import Shipbook from '@shipbook/node';
+import { Shipbook } from '@shipbook/node';
 
 // Process email queue with its own session
 await Shipbook.runInContext({ jobName: 'email-queue' }, async () => {

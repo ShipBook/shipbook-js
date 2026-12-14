@@ -6,6 +6,7 @@
 - A request whose client disconnects (app closed, network lost, client timeout) now gets its end in the log, with how long it ran. Its outcome is `cancelled`, not an error, and it has a status only if the response had started.
 - The same for calls on an MCP transport wrapped with `Shipbook.mcpTransport()`: a call the client cancels, or one still open when the connection closes, now ends as `cancelled`.
 - An MCP server over Streamable HTTP answers again when its transport is wrapped with `Shipbook.mcpTransport()`. Before, no call reached it and every client timed out. If you also use `expressMiddleware()` or `nestjsInterceptor()`, each call is still logged once.
+- `import Shipbook from '@shipbook/node'` works in ES module projects (`"type": "module"` in package.json, or a `.mjs` file). The default import was the wrong object there, and the app stopped with `Shipbook.start is not a function`. `import { Shipbook } from '@shipbook/node'` worked before and still does.
 
 ## 1.7.2
 ### Fixed
