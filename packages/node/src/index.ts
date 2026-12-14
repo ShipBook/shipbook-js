@@ -1,5 +1,5 @@
 import { Log, appenderFactory, logManager, InnerLog, connectionClient, HttpMethod, Message, Exception, RequestKind } from '@shipbook/core';
-import type { ConfigResponse } from '@shipbook/core';
+import type { BaseAppender, ConfigResponse } from '@shipbook/core';
 import * as fs from 'fs';
 import * as path from 'path';
 import { storage, exceptionHandler, eventManager } from './adapters';
@@ -149,6 +149,11 @@ class ShipbookNode {
     Message.stackOffset = offset;
   }
 
+  // Call before start(): the app's Custom configuration creates the appender by this type name
+  registerAppender(type: string, appenderClass: new (name: string, config?: ConfigResponse) => BaseAppender): void {
+    appenderFactory.register(type, appenderClass);
+  }
+
   // Express middleware factory
   expressMiddleware = createExpressMiddleware;
 
@@ -196,6 +201,10 @@ export {
   Severity,
   SeverityUtil,
   RequestKind,
+  type BaseAppender,
+  type BaseLog,
+  type ConfigResponse,
+  type Message,
   type User,
   type IStorage,
   type IPlatform,

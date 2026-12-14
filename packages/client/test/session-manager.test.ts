@@ -10,7 +10,7 @@ import {
   PAUSE_HEADER,
   SESSION_LINK_HEADER
 } from '@shipbook/core';
-import type { IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse } from '@shipbook/core';
+import type { BaseAppender, BaseLog, IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse, Message } from '@shipbook/core';
 import sessionManager from '../src/session-manager';
 import Shipbook from '../src/shipbook';
 import { CLIENT_VERSION } from '../src/generated';
@@ -628,6 +628,57 @@ describe('SDK control plane', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
 
       expect(await Shipbook.start('app1', 'key1')).toBe(SESSION_URL);
+    });
+  });
+
+  describe('registerAppender', () => {
+    class AnalyticsAppender implements BaseAppender {
+      static created: AnalyticsAppender[] = [];
+      messages: string[] = [];
+
+      constructor(public name: string, public config?: ConfigResponse) {
+        AnalyticsAppender.created.push(this);
+      }
+
+      update() {}
+      push(log: BaseLog) {
+        if (log.type === 'message') this.messages.push((log as Message).message);
+      }
+      flush() {}
+      destructor() {}
+    }
+
+    const analyticsConfig: ConfigResponse = {
+      appenders: [...cloudConfig.appenders, { type: 'AnalyticsAppender', name: 'analytics', config: { dataset: 'errors' } }],
+      loggers: [...cloudConfig.loggers, { name: '', severity: 'Error', appenderRef: 'analytics' }]
+    };
+
+    beforeEach(() => {
+      AnalyticsAppender.created = [];
+      Shipbook.registerAppender('AnalyticsAppender', AnalyticsAppender);
+    });
+
+    test("creates the appender the app's configuration names and gives it its logger's severities", async () => {
+      fetchSpy.mockImplementation(async () =>
+        new Response(JSON.stringify({ token: 'token', sessionUrl: SESSION_URL, sessionLink: 'link', config: analyticsConfig })));
+      await Shipbook.start('app1', 'key1');
+
+      const log = Shipbook.getLogger('Checkout');
+      log.e('payment failed');
+      log.i('cart opened');
+      await settle();
+
+      expect(AnalyticsAppender.created).toHaveLength(1);
+      const [appender] = AnalyticsAppender.created;
+      expect(appender.name).toBe('analytics');
+      expect(appender.config).toEqual({ dataset: 'errors' });
+      expect(appender.messages).toEqual(['payment failed']);
+    });
+
+    test('creates nothing when the configuration does not name it', async () => {
+      await Shipbook.start('app1', 'key1');
+
+      expect(AnalyticsAppender.created).toEqual([]);
     });
   });
 });

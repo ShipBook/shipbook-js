@@ -1,5 +1,5 @@
-import { InnerLog, Log, logManager } from '@shipbook/core';
-import type { PlatformAdapters } from '@shipbook/core';
+import { appenderFactory, InnerLog, Log, logManager } from '@shipbook/core';
+import type { BaseAppender, ConfigResponse, PlatformAdapters } from '@shipbook/core';
 import { connectionClient } from '@shipbook/core';
 import { ScreenEvent, Message } from '@shipbook/core';
 import sessionManager from './session-manager';
@@ -136,6 +136,19 @@ export default class Shipbook {
    */
   static setStackOffset(offset: number): void {
     Message.stackOffset = offset;
+  }
+
+  /**
+   * Register a custom appender type. Call it before start().
+   *
+   * @param type The type name the app's Custom configuration uses for this appender
+   * @param appenderClass The appender class, created with the name and config from that configuration
+   */
+  static registerAppender(
+    type: string,
+    appenderClass: new (name: string, config?: ConfigResponse) => BaseAppender
+  ): void {
+    appenderFactory.register(type, appenderClass);
   }
 
   /**

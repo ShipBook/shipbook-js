@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+### Added
+- New `Shipbook.registerAppender(type, appenderClass)`. Register your own appender class before `start()`, name its type in the app's Custom configuration in the Shipbook console, and it receives your logs as well. The `BaseAppender`, `BaseLog`, `Message` and `ConfigResponse` types are exported for writing one in TypeScript.
+
 ### Fixed
 - The SDK no longer keeps your process alive. A script that is done, or a server whose own `SIGTERM` handler only closes it, now exits by itself, and what is still waiting is sent first. Before, it ran until something killed it.
 - A request whose client disconnects (app closed, network lost, client timeout) now gets its end in the log, with how long it ran. Its outcome is `cancelled`, not an error, and it has a status only if the response had started.
