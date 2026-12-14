@@ -4,9 +4,10 @@ import { runInRequest } from '../src/middleware/request-events';
 import { requestContext } from '../src/context/request-context';
 
 // Shaped like @modelcontextprotocol/sdk 1.26's JSONRPCMessage and Transport (generic onmessage included), so this also checks assignability.
+type Params = { [key: string]: unknown, _meta?: { progressToken?: string | number } };
 type JSONRPCMessage =
-  | { jsonrpc: '2.0', id: string | number, method: string, params?: Record<string, unknown> }
-  | { jsonrpc: '2.0', method: string, params?: Record<string, unknown> }
+  | { jsonrpc: '2.0', id: string | number, method: string, params?: Params }
+  | { jsonrpc: '2.0', method: string, params?: Params }
   | { jsonrpc: '2.0', id: string | number, result: Record<string, unknown> }
   | { jsonrpc: '2.0', id: string | number, error: { code: number, message: string, data?: unknown } };
 
@@ -17,7 +18,7 @@ class StdioServerTransport {
   onerror?: (error: Error) => void;
   onmessage?: <T extends JSONRPCMessage>(message: T, extra?: { authInfo?: unknown }) => void;
   async start() {}
-  async close() {}
+  async close() { this.onclose?.(); }
   async send(message: JSONRPCMessage, _options?: { relatedRequestId?: string | number }) { this.sent.push(message); }
   receive(message: JSONRPCMessage) { this.onmessage?.(message); }
 }
@@ -46,6 +47,8 @@ describe('MCP transport', () => {
     };
     return { transport, handled };
   }
+
+  const ends = () => pushed.filter(p => (p.log as RequestEvent).event === RequestEventPhase.End);
 
   it('reads a tool call as a request of the connection, ended by its response', async () => {
     const { transport, handled } = connect();
@@ -80,6 +83,58 @@ describe('MCP transport', () => {
     expect(starts).toHaveLength(2);
     expect(starts[0].sessionId).toBe(starts[1].sessionId);
     expect(starts[0].requestId).not.toBe(starts[1].requestId);
+  });
+
+  it('ends a call the client cancels once, as cancelled, in its own request', async () => {
+    const { transport, handled } = connect();
+    transport.receive({ jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'get-logs' } });
+    transport.receive({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get-alerts' } });
+    transport.receive({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 0, reason: 'timeout' } });
+    await transport.send({ jsonrpc: '2.0', id: 0, result: {} }); // a server may answer anyway
+
+    const start = pushed.find(p => (p.log as RequestEvent).operation === 'tools/call get-logs')!;
+    expect(ends()).toHaveLength(1);
+    expect(ends()[0].log).toMatchObject({ operation: 'tools/call get-logs', outcome: RequestOutcome.Cancelled, startOrderId: start.log.orderId });
+    expect(ends()[0].requestId).toBe(start.requestId);
+    expect(handled).toHaveLength(3);
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it('ignores a cancellation of a call that was already answered', async () => {
+    const { transport } = connect();
+    transport.receive({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    await transport.send({ jsonrpc: '2.0', id: 1, result: {} });
+    transport.receive({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
+
+    expect(ends().map(p => (p.log as RequestEvent).outcome)).toEqual([RequestOutcome.Ok]);
+  });
+
+  it('ends every call still open when the connection closes, before the close handlers run', async () => {
+    const raw = new StdioServerTransport();
+    const endsAtClose: Record<string, number> = {};
+    raw.onclose = () => { endsAtClose.app = ends().length; };
+    const transport = instrumentMcpTransport(raw);
+    transport.onmessage = () => {};
+    // As the MCP Protocol's connect() does: keep the handler that was there, and call it from its own.
+    const previous = transport.onclose;
+    transport.onclose = () => { previous?.(); endsAtClose.protocol = ends().length; };
+    transport.receive({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    transport.receive({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get-logs' } });
+    transport.receive({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get-alerts' } });
+    await transport.send({ jsonrpc: '2.0', id: 1, result: {} });
+    await transport.close();
+    await transport.close();
+
+    expect(ends().map(p => (p.log as RequestEvent).outcome)).toEqual([RequestOutcome.Ok, RequestOutcome.Cancelled, RequestOutcome.Cancelled]);
+    expect(endsAtClose).toEqual({ app: 3, protocol: 3 });
+  });
+
+  it('ends open calls on a transport nobody set a close handler on', async () => {
+    const { transport } = connect();
+    transport.receive({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    await transport.close();
+
+    expect(ends().map(p => (p.log as RequestEvent).outcome)).toEqual([RequestOutcome.Cancelled]);
   });
 });
 

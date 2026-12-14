@@ -2,7 +2,7 @@
 
 ## Unreleased
 ### Added
-- `RequestOutcome.Cancelled`: the connection closed before the response was complete. `@shipbook/node` writes it.
+- `RequestOutcome.Cancelled`: the client cancelled the request, or its connection closed, before the response was complete. `@shipbook/node` writes it.
 
 ## 2.6.0
 ### Added

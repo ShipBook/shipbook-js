@@ -4,6 +4,7 @@
 ### Fixed
 - The SDK no longer keeps your process alive. A script that is done, or a server whose own `SIGTERM` handler only closes it, now exits by itself, and what is still waiting is sent first. Before, it ran until something killed it.
 - A request whose client disconnects (app closed, network lost, client timeout) now gets its end in the log, with how long it ran. Its outcome is `cancelled`, not an error, and it has a status only if the response had started.
+- The same for calls on an MCP transport wrapped with `Shipbook.mcpTransport()`: a call the client cancels, or one still open when the connection closes, now ends as `cancelled`.
 
 ## 1.7.2
 ### Fixed
