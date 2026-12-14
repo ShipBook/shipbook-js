@@ -2,6 +2,8 @@ import { createExpressMiddleware, ExpressExtractors } from '../src/middleware/ex
 import { requestContext } from '../src/context/request-context';
 import { logManager, RequestEvent, RequestEventPhase, RequestKind, RequestOutcome } from '@shipbook/core';
 import type { Request, Response, NextFunction } from 'express';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 import type { Attributes } from '../src';
 
 // Mock request factory
@@ -354,6 +356,79 @@ describe('Express Middleware', () => {
       expect(end.event.duration).toBeGreaterThanOrEqual(0);
       expect(end.requestId).toBe(start.requestId);
       expect(end.sessionId).toBe(start.sessionId);
+    });
+
+    it('emits one end event, the one of finish, when the response then closes', () => {
+      const res = createMockResponse();
+      (res as { statusCode: number }).statusCode = 200;
+      createExpressMiddleware()(createMockRequest(), res, () => {});
+
+      res.__trigger('finish');
+      res.__triggerClose!();
+
+      expect(pushed).toHaveLength(2);
+      expect(pushed[1].event).toMatchObject({ status: 200, outcome: RequestOutcome.Ok });
+    });
+
+    it.each([
+      ['no status before the headers are sent', false, 200, undefined, RequestOutcome.Cancelled],
+      ['the status the client got', true, 200, 200, RequestOutcome.Cancelled],
+      ['an error when that status is a 5xx', true, 502, 502, RequestOutcome.Error]
+    ])('ends a request closed before its response finished with %s', (_name, headersSent, statusCode, status, outcome) => {
+      const res = createMockResponse();
+      Object.assign(res, { headersSent, statusCode });
+      createExpressMiddleware()(createMockRequest(), res, () => {});
+
+      res.__triggerClose!();
+
+      expect(pushed).toHaveLength(2);
+      const [start, end] = pushed;
+      expect(end.event).toMatchObject({ event: RequestEventPhase.End, method: 'GET', route: '/api/test', outcome, startOrderId: start.event.orderId });
+      expect(end.event.status).toBe(status);
+      expect(end.requestId).toBe(start.requestId);
+      expect(end.sessionId).toBe(start.sessionId);
+    });
+
+    describe('when a real client disconnects', () => {
+      // Serves one request with the handler, hangs up once it arrived, and waits for the server to see that.
+      const disconnectFrom = async (handler: (req: Request, res: Response, hangUp: () => Promise<void>) => unknown) => {
+        let handled!: Promise<unknown>;
+        const server = http.createServer((req, res) => {
+          const closed = new Promise<void>(resolve => res.on('close', resolve));
+          handled = Promise.resolve(handler(req as Request, res as Response, () => { client.destroy(); return closed; }));
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        const client = http.get({ port: (server.address() as AddressInfo).port, host: '127.0.0.1', path: '/slow', agent: false });
+        await new Promise(resolve => client.on('error', resolve));
+        await handled;
+        await new Promise(resolve => server.close(resolve));
+      };
+
+      it('ends the request once, also when the handler answers afterwards', async () => {
+        await disconnectFrom(async (req, res, hangUp) => {
+          createExpressMiddleware()(req, res, () => {});
+          await hangUp();
+          res.end('too late');
+        });
+
+        expect(pushed.map(({ event }) => [event.event, event.status, event.outcome])).toEqual([
+          [RequestEventPhase.Start, undefined, undefined],
+          [RequestEventPhase.End, undefined, RequestOutcome.Cancelled]
+        ]);
+        expect(pushed[1].requestId).toBe(pushed[0].requestId);
+      });
+
+      it('ends a request whose client was gone before the middleware ran', async () => {
+        await disconnectFrom(async (req, res, hangUp) => {
+          await hangUp();
+          createExpressMiddleware()(req, res, () => {});
+        });
+
+        expect(pushed.map(({ event }) => [event.event, event.outcome])).toEqual([
+          [RequestEventPhase.Start, undefined],
+          [RequestEventPhase.End, RequestOutcome.Cancelled]
+        ]);
+      });
     });
 
     it('reports the route template once routing resolved it', () => {

@@ -1,4 +1,10 @@
-import { logManager, Exception, BaseLog } from '@shipbook/core';
+import { spawn } from 'child_process';
+import * as fs from 'fs';
+import * as http from 'http';
+import type { AddressInfo } from 'net';
+import * as os from 'os';
+import * as path from 'path';
+import { logManager, Exception, BaseLog, Message, RequestEvent, Session } from '@shipbook/core';
 import type { ExceptionCallback } from '@shipbook/core';
 import { Shipbook } from '../src/index';
 import { authManager } from '../src/auth/auth-manager';
@@ -116,6 +122,15 @@ describe('NodeEventManager', () => {
     expect(callback).toHaveBeenCalled();
     expect(kill).not.toHaveBeenCalled();
   });
+
+  it('on beforeExit runs the callbacks at most twice, so a failing upload cannot keep the process alive', () => {
+    const callback = jest.fn();
+    eventManager.onBackground(callback);
+    const onBeforeExit = lastListener('beforeExit');
+    for (let i = 0; i < 4; i++) onBeforeExit();
+
+    expect(callback).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('Shipbook.start', () => {
@@ -151,5 +166,108 @@ describe('Shipbook.start', () => {
     const before = process.listeners('SIGTERM').length;
     await Shipbook.shutdown();
     expect(process.listeners('SIGTERM').length).toBe(before - 1);
+  });
+});
+
+// In a process of its own (the built package): only there the event loop really empties.
+describe('a process that is done', () => {
+  let server: http.Server;
+  let storagePath: string;
+  let ingestStatus: number;
+  let ingests: number;
+  let uploaded: string[];
+  let outcomes: (string | undefined)[];
+
+  beforeEach(async () => {
+    storagePath = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-exit-'));
+    ingestStatus = 200;
+    ingests = 0;
+    uploaded = [];
+    outcomes = [];
+    server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        if (req.url!.endsWith('loginSdkServer')) {
+          const payload = Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 86400 })).toString('base64');
+          const config = {
+            // Longer than the test waits: what is uploaded was sent because the process ended.
+            appenders: [{ type: 'SBCloudAppender', name: 'cloud', config: { maxTime: 60, flushSeverity: 'Verbose' } }],
+            loggers: [{ name: '', severity: 'Verbose', appenderRef: 'cloud' }]
+          };
+          return res.end(JSON.stringify({ token: `header.${payload}.signature`, config }));
+        }
+        ingests++;
+        res.statusCode = ingestStatus;
+        if (ingestStatus === 200) {
+          const { sessions } = JSON.parse(body) as { sessions: Session[] };
+          const logs = sessions.flatMap(session => session.logs!);
+          uploaded.push(...logs.map(log => (log as Message).message));
+          outcomes.push(...logs.map(log => (log as RequestEvent).outcome));
+        }
+        res.end('{}');
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  });
+
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(storagePath, { recursive: true, force: true });
+  });
+
+  // Resolves with the exit code, or with the signal that stopped a process still alive after 4 s.
+  const run = (code: string) => new Promise<number | NodeJS.Signals | null>(resolve => {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    const child = spawn(process.execPath, ['-e', `
+      const { Shipbook } = require(${JSON.stringify(path.join(__dirname, '..'))});
+      const log = Shipbook.getLogger('test');
+      Shipbook.setConnectionUrl('${url}');
+      Shipbook.start('app', 'key').then(() => { ${code} });
+    `], { env: { ...process.env, SHIPBOOK_STORAGE_PATH: storagePath }, timeout: 4000 });
+    child.on('exit', (exitCode, signal) => resolve(exitCode ?? signal));
+  });
+
+  it('exits by itself and sends what it holds', async () => {
+    expect(await run("log.e('last words');")).toBe(0);
+    expect(uploaded).toEqual(['last words']);
+  });
+
+  it("sends what the app's own beforeExit cleanup logs", async () => {
+    expect(await run("process.once('beforeExit', () => setTimeout(() => log.e('cleaned up'), 200)); log.e('last words');")).toBe(0);
+    expect(uploaded).toEqual(['last words', 'cleaned up']);
+  });
+
+  it('exits when its uploads fail', async () => {
+    ingestStatus = 500;
+    expect(await run("log.e('last words');")).toBe(0);
+    expect(ingests).toBe(2);
+  });
+
+  it("exits after the app's own SIGTERM handler closes its server", async () => {
+    const code = await run(`
+      const server = require('http').createServer().listen(0, () => {
+        process.on('SIGTERM', () => server.close(() => log.e('closed')));
+        process.kill(process.pid, 'SIGTERM');
+      });`);
+
+    expect(code).toBe(0);
+    expect(uploaded).toEqual(['closed']);
+  });
+
+  it("shutdown() in server.close's callback still sends the end of a request cancelled on the last connection", async () => {
+    const code = await run(`
+      const http = require('http');
+      const server = http.createServer((req, res) => {
+        Shipbook.expressMiddleware()(req, res, () => log.e('in the request'));
+        server.close(() => Shipbook.shutdown().then(() => process.exit(0)));
+        client.destroy();
+      }).listen(0, () => { client = http.get({ port: server.address().port, agent: false }).on('error', () => {}); });
+      let client;`);
+
+    expect(code).toBe(0);
+    expect(uploaded[1]).toBe('in the request');
+    expect(outcomes).toEqual([undefined, undefined, 'cancelled']);
   });
 });

@@ -1,5 +1,6 @@
 import { InnerLog, connectionClient, HttpMethod } from '@shipbook/core';
 import type { ConfigResponse } from '@shipbook/core';
+import { setUnrefTimeout } from '../utils/before-exit';
 
 export interface LoginResult {
   token: string;
@@ -66,7 +67,7 @@ class AuthManager {
       clearTimeout(this.refreshTimer);
     }
 
-    this.refreshTimer = setTimeout(() => {
+    this.refreshTimer = setUnrefTimeout(() => {
       this.doLogin();
     }, ms);
   }

@@ -14,14 +14,24 @@ export function jsonRpcOperation(body: unknown) {
   return operations.length ? operations.join(', ') : undefined;
 }
 
-// Call inside the request's context with its start; 'finish' fires outside it (re-entered for the end), and routing and body parsing may only be done by then.
+// Call inside the request's context with its start; 'finish' and 'close' fire outside it (re-entered for the end), and routing and body parsing may only be done by then.
 export function trackRequest(ctx: RequestContext, res: ServerResponse, start: RequestEvent, route: () => string, body: () => unknown) {
   logManager.push(start);
-  res.on('finish', () => {
+  let ended = false;
+  const end = (completed: RequestOutcome) => {
+    if (ended) return;
+    ended = true;
+    // Until the headers are sent, statusCode is only Node's default 200.
+    const status = completed === RequestOutcome.Ok || res.headersSent ? res.statusCode : undefined;
     // As for an HTTP server span: a 4xx is the client's mistake, only a 5xx failed the request.
-    const outcome = res.statusCode >= 500 ? RequestOutcome.Error : RequestOutcome.Ok;
-    requestContext.enter(ctx, () => logManager.push(endRequestEvent(start, ctx, route(), jsonRpcOperation(body()), res.statusCode, outcome)));
-  });
+    const outcome = status !== undefined && status >= 500 ? RequestOutcome.Error : completed;
+    requestContext.enter(ctx, () => logManager.push(endRequestEvent(start, ctx, route(), jsonRpcOperation(body()), status, outcome)));
+  };
+  res.on('finish', () => end(RequestOutcome.Ok));
+  // A completed response closes too, after its finish; alone, the connection was lost first.
+  res.on('close', () => end(RequestOutcome.Cancelled));
+  // Disconnected before this ran (a Nest guard or an earlier middleware was awaiting): its close has already fired.
+  if (res.destroyed) end(RequestOutcome.Cancelled);
 }
 
 // The end repeats the start's facts, with the route and operation as they are known once the request is done.

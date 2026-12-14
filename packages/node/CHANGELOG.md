@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+### Fixed
+- The SDK no longer keeps your process alive. A script that is done, or a server whose own `SIGTERM` handler only closes it, now exits by itself, and what is still waiting is sent first. Before, it ran until something killed it.
+- A request whose client disconnects (app closed, network lost, client timeout) now gets its end in the log, with how long it ran. Its outcome is `cancelled`, not an error, and it has a status only if the response had started.
+
 ## 1.7.2
 ### Fixed
 - A failed upload no longer loses its logs. When the Shipbook server is busy, the SDK keeps them and sends them after the wait the server asks for (5 minutes if it doesn't say). When the server can't be reached or answers with an error, it retries with a growing wait, up to 5 minutes.
