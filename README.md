@@ -51,7 +51,7 @@ The API is **identical across all platforms**:
 
 ```typescript
 // Import from your platform's package
-import Shipbook from '@shipbook/react-native';  // or @shipbook/browser, @shipbook/node
+import { Shipbook } from '@shipbook/react-native';  // or @shipbook/browser, @shipbook/node
 
 // Initialize with your credentials from shipbook.io
 await Shipbook.start('YOUR_APP_ID', 'YOUR_APP_KEY');

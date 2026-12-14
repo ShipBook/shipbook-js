@@ -11,7 +11,7 @@ npm install @shipbook/browser
 ## Quick Start
 
 ```typescript
-import Shipbook from '@shipbook/browser';
+import { Shipbook } from '@shipbook/browser';
 
 // Initialize Shipbook (do this once at app startup)
 await Shipbook.start('YOUR_APP_ID', 'YOUR_APP_KEY');
@@ -82,7 +82,7 @@ Shipbook.screen('HomePage');
 
 ```tsx
 import { useEffect, useRef } from 'react';
-import Shipbook from '@shipbook/browser';
+import { Shipbook } from '@shipbook/browser';
 
 const log = Shipbook.getLogger('App');
 
@@ -105,7 +105,7 @@ function App() {
 
 ```typescript
 // main.ts
-import Shipbook from '@shipbook/browser';
+import { Shipbook } from '@shipbook/browser';
 
 Shipbook.start('YOUR_APP_ID', 'YOUR_APP_KEY')
   .then(() => {
