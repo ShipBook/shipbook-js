@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- `@shipbook/browser` can be imported on a server, so a Next.js app can use it in an ordinary `'use client'` component. Before, the import stopped `next build` with `ReferenceError: document is not defined`. On the server, logs go only to the server's console and `Shipbook.start` does nothing; the session starts when the page runs in the browser.
+
 ## 2.0.0
 - Upgrade to get an SDK that follows the Shipbook server: it stops sending when the server refuses your app or is busy, and calling `Shipbook.start` again costs nothing.
 - The SDK obeys the server. If the server refuses the app (an unknown app ID, or traffic far past fair use), the SDK pauses: it sends nothing and drops new logs until the pause ends, at most 30 days and across restarts. If the server or a proxy answers busy (429 or 503), it waits (the `Retry-After` time, 5 minutes without one, at most an hour) and sends the saved logs afterwards. With inner logging on, the SDK prints `paused until …` or `backing off until …`.
