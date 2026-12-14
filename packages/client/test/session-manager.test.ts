@@ -13,7 +13,7 @@ import {
 import type { IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse } from '@shipbook/core';
 import sessionManager from '../src/session-manager';
 import Shipbook from '../src/shipbook';
-import { CLIENT_VERSION } from '../src/generated';
+import { CLIENT_VERSION } from '../src/generated/version';
 
 class MemoryStorage implements IStorage {
   items = new Map<string, string>();
