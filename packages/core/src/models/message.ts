@@ -34,14 +34,17 @@ export default class Message extends BaseLog {
     this.fileName = '';
     this.lineNumber = 0;
 
+    this.parseStackTrace();
+
     if (error) {
+      // error.stack isn't always a string: it can be deleted, or built by a custom Error.prepareStackTrace
+      const errorStack = typeof error.stack === 'string' ? stackTraceParser.parse(error.stack) : [];
       this.exception = {
         name: error.name,
-        reason: error.message
+        reason: error.message,
+        stackTrace: errorStack.length > 0 ? errorStack.map(sf => new StackTraceElement(sf)) : this.stackTrace
       };
     }
-
-    this.parseStackTrace();
 
     // Set tag: use provided tag, or derive from fileName
     this.tag = tag ?? this.deriveTagFromFileName();
@@ -90,8 +93,6 @@ export default class Message extends BaseLog {
       this.lineNumber = frame.lineNumber ?? 0;
       this.column = frame.column ?? undefined;
     }
-
-    if (this.exception) this.exception.stackTrace = this.stackTrace;
 
     this.stackReceived = true;
     this.resolveList.forEach(resolve => resolve(this));

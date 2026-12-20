@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- A logged error arrives with its own stack trace. `log.e('Payment failed', error)` recorded the error's type and message, but the stack of the line that logged it, so the place that threw was missing. The log's own file and line are still those of the `log.e` call.
+
 ## 2.1.0
 - New `Shipbook.registerAppender(type, appenderClass)`. Register your own appender class before `start()`, name its type in the app's Custom configuration in the Shipbook console, and it receives your logs as well. The `BaseAppender`, `BaseLog`, `Message` and `ConfigResponse` types are exported for writing one in TypeScript.
 - Requires `@shipbook/client` 2.1.0.
