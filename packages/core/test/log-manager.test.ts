@@ -156,6 +156,57 @@ describe('LogManager with TestAppender', () => {
     expect(received.exception!.reason).toBe('test error');
   });
 
+  test('a logged error keeps the stack of where it was thrown', () => {
+    appender = configureWithTestAppender('Verbose', 'Verbose');
+    function throwDeep(): never {
+      throw new TypeError('deep');
+    }
+    function logCaught(): void {
+      try {
+        throwDeep();
+      } catch (error) {
+        new Log('Tag').e('failed', error);
+      }
+    }
+    logCaught();
+
+    const received = appender.messages[0];
+    expect(received.exception!.stackTrace![0].methodName).toContain('throwDeep');
+    expect(received.exception!.stackTrace![1].methodName).toContain('logCaught');
+    expect(received.function).toContain('logCaught');
+    expect(received.stackTrace![0].methodName).toContain('logCaught');
+    expect(received.lineNumber).toBeGreaterThan(received.exception!.stackTrace![0].lineNumber);
+  });
+
+  test('a logged error keeps its stack when the log itself needs none', () => {
+    appender = configureWithTestAppender('Verbose', 'Off');
+    function createError(): Error {
+      return new Error('created elsewhere');
+    }
+    new Log('Tag').e('failed', createError());
+
+    const received = appender.messages[0];
+    expect(received.stackTrace).toBeUndefined();
+    expect(received.exception!.stackTrace![0].methodName).toContain('createError');
+  });
+
+  test.each([
+    ['missing', undefined],
+    ['without frames', 'Error: no frames'],
+    ['not a string', [{ getFileName: () => 'a.js' }]]
+  ])('an error whose stack is %s falls back to the stack of the log', (_name, stack) => {
+    const error = new Error('no usable stack');
+    Object.defineProperty(error, 'stack', { value: stack });
+    function logIt(): void {
+      new Log('Tag').e('failed', error);
+    }
+    logIt();
+
+    const received = appender.messages[0];
+    expect(received.exception!.reason).toBe('no usable stack');
+    expect(received.exception!.stackTrace![0].methodName).toContain('logIt');
+  });
+
   test('message via Log contains caller info', () => {
     const log = new Log('TestTag');
     log.i('caller test');
