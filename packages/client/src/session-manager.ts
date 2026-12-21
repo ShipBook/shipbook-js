@@ -26,7 +26,7 @@ import type {
 import { Login } from './models';
 import type { LoginOptions, LoginResponse, RefreshTokenResponse } from './models';
 import { SBCloudAppender } from './appenders';
-import { CLIENT_VERSION } from './generated';
+import { CLIENT_VERSION } from './generated/version';
 
 const defaultConfig: ConfigResponse = {
   appenders: [
