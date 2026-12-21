@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.7.1
 ### Fixed
 - A logged error arrives with its own stack trace. `log.e('Payment failed', error)` recorded the error's type and message, but the stack of the line that logged it, so the place that threw was missing. The log's own file and line are still those of the `log.e` call.
 
