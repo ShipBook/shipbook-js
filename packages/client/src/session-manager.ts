@@ -83,6 +83,8 @@ class SessionManager {
   private pause?: Pause;
   private backOffUntil = 0;
   private loginDue = false;
+  // Set by a login answered 5xx or not answered; the cloud appender's send tries it again, as on iOS.
+  private loginFailed = false;
 
   // Platform adapters
   private storage!: IStorage;
@@ -124,6 +126,7 @@ class SessionManager {
     this.pause = undefined;
     this.backOffUntil = 0;
     this.loginDue = false;
+    this.loginFailed = false;
 
     const sdkHeader = `${this.platform.platformName}/${options.platformVersion ?? CLIENT_VERSION}`;
     connectionClient.setDeps({
@@ -149,6 +152,9 @@ class SessionManager {
       getUser: () => this.user,
       isPaused: () => this.dropsLogs(),
       isBlocked: () => this.isBlocked(),
+      retryLogin: () => {
+        if (this.loginFailed) this.innerLogin();
+      },
       sendRequest: (url, body, method) =>
         connectionClient.request(url, body, method as HttpMethod)
     });
@@ -209,6 +215,7 @@ class SessionManager {
 
     this.isInLoginRequest = true;
     this.loginDue = false;
+    this.loginFailed = false;
     this.token = undefined;
     this.sessionLink = undefined;
 
@@ -238,6 +245,7 @@ class SessionManager {
         return;
       }
       else {
+        this.loginFailed = true;
         InnerLog.e("didn't succeed to log");
         const text = await resp.text();
         if (text) {
@@ -247,6 +255,7 @@ class SessionManager {
       }
     } catch (e) {
       this.isInLoginRequest = false;
+      this.loginFailed = true;
       InnerLog.e('there was an error with the request', e);
       return;
     }
