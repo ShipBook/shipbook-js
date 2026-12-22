@@ -41,7 +41,15 @@ class MemoryStorage implements IStorage {
 }
 
 const platform: IPlatform = { os: 'test', osVersion: '1', platformName: 'browser', language: 'en-US' };
-const eventManager: IEventManager = { onBackground: () => () => {}, onForeground: () => () => {}, destroy() {} };
+const backgroundCallbacks = new Set<() => void>();
+const eventManager: IEventManager = {
+  onBackground: callback => {
+    backgroundCallbacks.add(callback);
+    return () => { backgroundCallbacks.delete(callback); };
+  },
+  onForeground: () => () => {},
+  destroy() {}
+};
 const exceptionHandler: IExceptionHandler = { start() {}, stop() {}, isActive: () => false };
 
 const customConfig: ConfigResponse = {
@@ -111,16 +119,20 @@ describe('SDK control plane', () => {
   let now: number;
   let fetchSpy: jest.SpiedFunction<typeof fetch>;
 
-  const loginOk = (sessionUrl = SESSION_URL) =>
-    new Response(JSON.stringify({ token: 'token', sessionUrl, sessionLink: 'link', config: cloudConfig }));
+  const loginOk = (sessionUrl = SESSION_URL, config = cloudConfig) =>
+    new Response(JSON.stringify({ token: 'token', sessionUrl, sessionLink: 'link', config }));
   const rejected = (status: number, headers: Record<string, string> = {}) => new Response('', { status, headers });
 
   const requestedPaths = () => fetchSpy.mock.calls.map(([url]) => String(url).replace(connectionClient.BASE_URL, ''));
   const headersOf = (call: number) => fetchSpy.mock.calls[call][1]!.headers as Headers;
-  const uploadedMessages = () => fetchSpy.mock.calls
-    .filter(([url]) => String(url).endsWith('sessions/uploadSavedData'))
-    .flatMap(([, init]) => JSON.parse(init!.body as string) as { logs: { message?: string; name?: string }[] }[])
-    .flatMap(session => session.logs.map(log => log.message ?? log.name));
+  const isUpload = (url: unknown) => String(url).endsWith('sessions/uploadSavedData');
+  const sessionsOf = (init?: RequestInit) =>
+    (JSON.parse(init!.body as string) as { token?: string; login?: object; user?: object; logs: { message?: string; name?: string }[] }[])
+      .map(session => ({ ...session, logs: session.logs.map(log => log.message ?? log.name) }));
+  const uploads = () => fetchSpy.mock.calls.filter(([url]) => isUpload(url)).map(([, init]) => init!);
+  const uploadedSessions = () => uploads().flatMap(sessionsOf);
+  const uploadedMessages = () => uploadedSessions().flatMap(session => session.logs);
+  const storedTypes = () => (storage.arrays.get('session_data') ?? []).map(item => (item as { type: string }).type);
   const storedMessages = () => (storage.arrays.get('session_data') ?? [])
     .map(item => (item as { data: { message?: string; name?: string } }).data)
     .flatMap(data => data.message ?? data.name ?? []);
@@ -435,25 +447,6 @@ describe('SDK control plane', () => {
       expect(uploadedMessages()).toEqual(['in the upload answered 503', 'kept', 'after the back-off']);
     });
 
-    test('an upload answered 500 neither backs off nor keeps its batch, as before', async () => {
-      await Shipbook.start('app1', 'key1');
-      const log = Shipbook.getLogger('test');
-      log.e('in the upload answered 500');
-      await settle();
-      fetchSpy.mockImplementationOnce(async () => rejected(500, { 'Retry-After': '120' }));
-      Shipbook.flush();
-      await settle();
-
-      log.e('next');
-      await settle();
-      Shipbook.flush();
-      await settle();
-
-      expect(requestedPaths()).toEqual(['auth/loginSdk', 'sessions/uploadSavedData', 'sessions/uploadSavedData']);
-      expect(uploadedMessages()).toEqual(['in the upload answered 500', 'next']);
-      expect(await storage.arraySize('session_data')).toBe(0);
-    });
-
     test('logout during a back-off logs in once it ends', async () => {
       await Shipbook.start('app1', 'key1');
       fetchSpy.mockImplementationOnce(async () => rejected(429, { 'Retry-After': '60' }));
@@ -574,6 +567,443 @@ describe('SDK control plane', () => {
 
       expect(await storage.getItem('pause')).toBeNull();
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('an upload the server did not take', () => {
+    const MAX_TIME = 5 * 1000;
+
+    // Stands in for the server: each upload gets the next answer, a 200 once they run out, and only a 200 keeps the rows.
+    const answerUploads = (...answers: Array<() => Response>) => {
+      const arrived: (string | undefined)[] = [];
+      fetchSpy.mockImplementation(async (url, init) => {
+        if (!isUpload(url)) return loginOk();
+        const response = answers.length ? answers.shift()!() : new Response('');
+        if (response.ok) arrived.push(...sessionsOf(init).flatMap(session => session.logs));
+        return response;
+      });
+      return arrived;
+    };
+    const flush = async () => {
+      Shipbook.flush();
+      await settle();
+    };
+    const wait = async (ms: number) => {
+      now += ms;
+      jest.advanceTimersByTime(ms);
+      await settle();
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask', 'Date'] });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    test.each([
+      ['answered 500', () => rejected(500)],
+      ['answered 502 with Retry-After', () => rejected(502, { 'Retry-After': '120' })],
+      ['answered 500 with a body that breaks off', () => Object.assign(rejected(500), { text: async () => { throw new TypeError('network error'); } })],
+      ['that got no answer', () => { throw new TypeError('Failed to fetch'); }]
+    ])('an upload %s stays on the device, is sent again and arrives once', async (_name, answer) => {
+      await Shipbook.start('app1', 'key1');
+      const arrived = answerUploads(answer);
+      const log = Shipbook.getLogger('test');
+      log.e('in the failed upload');
+      await settle();
+      await flush();
+
+      expect(arrived).toEqual([]);
+      expect(storedTypes()).toEqual(['token', 'message']);
+      expect(storedMessages()).toEqual(['in the failed upload']);
+
+      log.e('next');
+      await settle();
+      await flush();
+      await flush();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'sessions/uploadSavedData', 'sessions/uploadSavedData']);
+      expect(arrived).toEqual(['in the failed upload', 'next']);
+      expect(uploadedSessions().slice(1).map(session => session.token)).toEqual(['token', 'token']);
+      expect(await storage.arraySize('session_data')).toBe(0);
+      expect(sessionManager.token).toBe('token');
+    });
+
+    test.each([403, 404])('an upload answered %i is dropped, as before: it would be refused again', async status => {
+      await Shipbook.start('app1', 'key1');
+      const arrived = answerUploads(() => rejected(status));
+      const log = Shipbook.getLogger('test');
+      log.e('in the refused upload');
+      await settle();
+      await flush();
+
+      expect(await storage.arraySize('session_data')).toBe(0);
+
+      log.e('next');
+      await settle();
+      await flush();
+
+      expect(arrived).toEqual(['next']);
+    });
+
+    test('is tried again by the timer after a wait that doubles up to 300 seconds, and an upload that arrives resets it', async () => {
+      await Shipbook.start('app1', 'key1');
+      let down = true;
+      const arrived = answerUploads();
+      const server = fetchSpy.getMockImplementation()!;
+      fetchSpy.mockImplementation(async (url, init) => {
+        if (down) throw new TypeError('Failed to fetch');
+        return server(url, init);
+      });
+      const log = Shipbook.getLogger('test');
+      log.e('kept');
+      await settle();
+      await wait(MAX_TIME);
+      expect(uploads()).toHaveLength(1);
+
+      let tries = 1;
+      for (const seconds of [10, 20, 40, 80, 160, 300, 300]) {
+        await wait(seconds * 1000 - 1);
+        expect(uploads()).toHaveLength(tries);
+        await wait(1);
+        expect(uploads()).toHaveLength(++tries);
+      }
+
+      down = false;
+      await wait(300 * 1000);
+      expect(arrived).toEqual(['kept']);
+
+      log.e('after the outage');
+      await settle();
+      await wait(MAX_TIME);
+      expect(arrived).toEqual(['kept', 'after the outage']);
+      expect(await storage.arraySize('session_data')).toBe(0);
+    });
+
+    test('answered 503 goes up when the back-off ends, without a new log', async () => {
+      await Shipbook.start('app1', 'key1');
+      const arrived = answerUploads(() => rejected(503, { 'Retry-After': '60' }));
+      Shipbook.getLogger('test').e('kept');
+      await settle();
+      await flush();
+
+      for (let seconds = 0; seconds < 50; seconds += 10) await wait(10 * 1000);
+      expect(uploads()).toHaveLength(1);
+
+      await wait(10 * 1000);
+      expect(uploads()).toHaveLength(2);
+      expect(arrived).toEqual(['kept']);
+    });
+
+    test('because its token expired and could not be refreshed stays on the device', async () => {
+      await Shipbook.start('app1', 'key1');
+      Shipbook.getLogger('test').e('kept');
+      await settle();
+      fetchSpy
+        .mockImplementationOnce(async () => new Response(JSON.stringify({ name: 'TokenExpired' }), { status: 401, statusText: 'TokenExpired' }))
+        .mockImplementationOnce(async () => rejected(500));
+      await flush();
+
+      expect(requestedPaths()).toEqual(['auth/loginSdk', 'sessions/uploadSavedData', 'auth/refreshSdkToken']);
+      expect(sessionManager.token).toBeUndefined();
+      expect(storedMessages()).toEqual(['kept']);
+    });
+
+    test('because another request replaced its token meanwhile is sent again under the new one', async () => {
+      await Shipbook.start('app1', 'key1');
+      const arrived = answerUploads(() => {
+        sessionManager.token = 'token2';
+        return rejected(401);
+      });
+      Shipbook.getLogger('test').e('kept');
+      await settle();
+      await flush();
+      expect(storedMessages()).toEqual(['kept']);
+
+      await flush();
+      expect(arrived).toEqual(['kept']);
+      expect(headersOf(2).get('Authorization')).toBe('Bearer token2');
+    });
+
+    test('a row saved while an upload reads the storage is uploaded with its token', async () => {
+      await Shipbook.start('app1', 'key1');
+      const log = Shipbook.getLogger('test');
+      log.e('first');
+      await settle();
+      const pop = storage.popAllArrayObj.bind(storage);
+      jest.spyOn(storage, 'popAllArrayObj').mockImplementationOnce(async key => {
+        const rows = await pop(key);
+        log.e('during the read');
+        await settle();
+        return rows;
+      });
+      Shipbook.flush();
+      await settle();
+      await settle();
+      await flush();
+
+      expect(uploadedSessions()).toEqual([{ token: 'token', logs: ['first'] }, { token: 'token', logs: ['during the read'] }]);
+    });
+
+    test('storage that passed its limit is emptied, and the next row is saved with its token', async () => {
+      await Shipbook.start('app1', 'key1');
+      const log = Shipbook.getLogger('test');
+      log.e('before the limit');
+      await settle();
+      await storage.pushArrayObj('session_data', Array.from({ length: 5000 }, () => ({ type: 'message', data: { message: 'old' } })));
+
+      log.e('after the limit');
+      await settle();
+
+      expect(storedTypes()).toEqual(['token', 'message']);
+      expect(storedMessages()).toEqual(['after the limit']);
+    });
+
+    describe('or that has to outlive its page', () => {
+      const large = (number: number) => `${number} ${'x'.repeat(4000)}`;
+      const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+      const numbers = (messages: (string | undefined)[]) => messages.map(message => Number(message!.split(' ')[0]));
+      const hide = async () => {
+        backgroundCallbacks.forEach(callback => callback());
+        await settle();
+      };
+
+      test('goes with keepalive when it fits, and without it when it is too large or a retry', async () => {
+        await Shipbook.start('app1', 'key1');
+        const log = Shipbook.getLogger('test');
+        const flushed = async (message: string) => {
+          log.e(message);
+          await settle();
+          await flush();
+        };
+
+        await flushed('small');
+        await flushed('x'.repeat(70 * 1024));
+        await flushed('\u20ac'.repeat(25 * 1024)); // 25 K characters, 75 KiB in UTF-8
+        fetchSpy.mockImplementationOnce(async () => rejected(500));
+        await flushed('fails first');
+        await flush();
+        await flushed('after the retry arrived');
+
+        expect(uploads().map(init => init.keepalive)).toEqual([true, undefined, undefined, true, undefined, true]);
+      });
+
+      test('carries the newest rows that fit when the tab is hidden, and the timer sends the older ones', async () => {
+        await Shipbook.start('app1', 'key1');
+        const log = Shipbook.getLogger('test');
+        range(0, 30).forEach(number => log.e(large(number)));
+        await settle();
+
+        await hide();
+
+        expect(uploads()).toHaveLength(1);
+        const [hidden] = uploads();
+        const sent = numbers(uploadedMessages());
+        expect(hidden.keepalive).toBe(true);
+        expect(Buffer.byteLength(hidden.body as string)).toBeLessThanOrEqual(60 * 1024);
+        expect(uploadedSessions().map(session => session.token)).toEqual(['token']);
+        expect(sent.length).toBeGreaterThan(5);
+        expect(sent).toEqual(range(30 - sent.length, 30));
+        expect(numbers(storedMessages())).toEqual(range(0, 30 - sent.length));
+
+        await wait(MAX_TIME);
+
+        expect(uploads()).toHaveLength(2);
+        expect(numbers(uploadedMessages().slice(sent.length))).toEqual(range(0, 30 - sent.length));
+        expect(await storage.arraySize('session_data')).toBe(0);
+      });
+
+      test('never splits the rows of a login: two uploads would make two sessions of them', async () => {
+        await Shipbook.start('app1', 'key1');
+        await storage.pushArrayObj('session_data', [
+          { type: 'login', data: { appId: 'app1' } },
+          ...range(0, 30).map(number => ({ type: 'message', data: { type: 'message', message: large(number) } }))
+        ]);
+        Shipbook.getLogger('test').e('30 written in this session');
+        await settle();
+        const sent = () => uploadedSessions().map(session => ({ login: !!session.login, rows: numbers(session.logs) }));
+
+        await hide();
+        expect(sent()).toEqual([{ login: false, rows: [30] }]);
+
+        await wait(MAX_TIME);
+        expect(sent()).toEqual([{ login: false, rows: [30] }, { login: true, rows: range(0, 30) }]);
+      });
+
+      test('stays in storage when the last upload failed: the retry does not outlive the page', async () => {
+        await Shipbook.start('app1', 'key1');
+        const arrived = answerUploads(() => rejected(500));
+        Shipbook.getLogger('test').e('kept');
+        await settle();
+        await flush();
+
+        await hide();
+        expect(uploads()).toHaveLength(1);
+        expect(storedMessages()).toEqual(['kept']);
+
+        await wait(2 * MAX_TIME);
+        expect(arrived).toEqual(['kept']);
+      });
+    });
+  });
+
+  describe('a row written before its token arrives', () => {
+    let answerToken: (response: Response) => void;
+    let failToken: (error: Error) => void;
+    const holdNextRequest = () => fetchSpy.mockImplementationOnce(() => new Promise<Response>((resolve, reject) => {
+      answerToken = resolve;
+      failToken = reject;
+    }));
+    const startHeld = async () => {
+      holdNextRequest();
+      const started = Shipbook.start('app1', 'key1');
+      await settle();
+      return { started };
+    };
+
+    test("a log and a user written while the login is out are uploaded under the session's token, not as a session of their own", async () => {
+      const { started } = await startHeld();
+      Shipbook.getLogger('test').e('while the login is out');
+      Shipbook.registerUser('user1');
+      await settle();
+      expect(storedTypes()).toEqual([]);
+
+      answerToken(loginOk());
+      expect(await started).toBe(SESSION_URL);
+      await settle();
+
+      expect(uploadedSessions()).toEqual([{ token: 'token', user: { userId: 'user1' }, logs: ['while the login is out'] }]);
+      expect(await storage.arraySize('session_data')).toBe(0);
+    });
+
+    test('a log written while the answer of the login is being read is uploaded under its token', async () => {
+      const { started } = await startHeld();
+      const answer = await loginOk().json();
+      answerToken(Object.assign(loginOk(), {
+        json: async () => {
+          Shipbook.getLogger('test').e('while the answer is read');
+          await settle();
+          return answer;
+        }
+      }));
+      await started;
+      await settle();
+
+      expect(uploadedSessions()).toEqual([{ token: 'token', logs: ['while the answer is read'] }]);
+    });
+
+    test('a start with no connection still saves with its login, and the next start uploads it', async () => {
+      const { started } = await startHeld();
+      const log = Shipbook.getLogger('test');
+      log.e('while the login is out');
+      await settle();
+      expect(storedTypes()).toEqual([]);
+
+      failToken(new TypeError('Failed to fetch'));
+      expect(await started).toBeUndefined();
+      await settle();
+      log.e('after the login failed');
+      await settle();
+
+      expect(storedTypes()).toEqual(['login', 'message', 'message']);
+      expect(storedMessages()).toEqual(['while the login is out', 'after the login failed']);
+
+      logManager.config({ appenders: [], loggers: [] });
+      Shipbook.init({ storage, platform, eventManager, exceptionHandler, platformVersion: '1.2.3' });
+      expect(await Shipbook.start('app1', 'key1')).toBe(SESSION_URL);
+      await settle();
+
+      expect(uploadedSessions()).toEqual([
+        { login: expect.objectContaining({ appId: 'app1', appKey: 'key1' }), logs: ['while the login is out', 'after the login failed'] }
+      ]);
+    });
+
+    test('a tab hidden while the login is out saves what waits for the token, with its login', async () => {
+      const { started } = await startHeld();
+      Shipbook.getLogger('test').e('while the login is out');
+      await settle();
+      expect(storedTypes()).toEqual([]);
+
+      backgroundCallbacks.forEach(callback => callback());
+      await settle();
+      expect(storedTypes()).toEqual(['login', 'message']);
+
+      answerToken(loginOk());
+      await started;
+      await settle();
+    });
+
+    test("a log waits through a login whose configuration replaces the cloud appender", async () => {
+      const { started } = await startHeld();
+      Shipbook.getLogger('test').e('while the login is out');
+      await settle();
+
+      answerToken(loginOk(SESSION_URL, {
+        appenders: [{ ...cloudConfig.appenders[0], name: 'renamed' }],
+        loggers: [{ ...cloudConfig.loggers[0], appenderRef: 'renamed' }]
+      }));
+      await started;
+      await settle();
+      Shipbook.flush();
+      await settle();
+
+      expect(uploadedSessions()).toEqual([{ token: 'token', logs: ['while the login is out'] }]);
+    });
+
+    test('keeps at most 5000 rows in memory, the newest ones', async () => {
+      const { started } = await startHeld();
+      const log = Shipbook.getLogger('test');
+      for (let number = 0; number < 5003; number++) log.e(String(number));
+      await settle();
+
+      answerToken(loginOk());
+      await started;
+      await settle();
+
+      const messages = uploadedMessages();
+      expect(messages).toHaveLength(5000);
+      expect([messages[0], messages[4999]]).toEqual(['3', '5002']);
+    });
+
+    test.each([
+      ['during the refresh', async () => { Shipbook.getLogger('test').e('in the refresh'); return sessionManager.refreshToken(); }],
+      ['just before it, while the storage is read', () => new Promise<boolean>(resolve => {
+        jest.spyOn(storage, 'arraySize').mockImplementationOnce(async () => {
+          void sessionManager.refreshToken().then(resolve);
+          return 0;
+        });
+        Shipbook.getLogger('test').e('in the refresh');
+      })]
+    ])('a log written %s is uploaded under the new token', async (_name, refreshWithLog) => {
+      await Shipbook.start('app1', 'key1');
+      holdNextRequest();
+      const refreshed = refreshWithLog();
+      await settle();
+      expect(storedTypes()).toEqual([]);
+
+      answerToken(new Response(JSON.stringify({ token: 'token2' })));
+      expect(await refreshed).toBe(true);
+      await settle();
+      Shipbook.flush();
+      await settle();
+
+      expect(uploadedSessions()).toEqual([{ token: 'token2', logs: ['in the refresh'] }]);
+    });
+
+    test('a log written during a token refresh that fails is saved with the login, as before', async () => {
+      await Shipbook.start('app1', 'key1');
+      holdNextRequest();
+      const refreshed = sessionManager.refreshToken();
+      Shipbook.getLogger('test').e('in the refresh');
+      await settle();
+
+      answerToken(rejected(500));
+      expect(await refreshed).toBe(false);
+      await settle();
+
+      expect(storedTypes()).toEqual(['login', 'message']);
     });
   });
 
