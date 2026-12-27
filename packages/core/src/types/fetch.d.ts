@@ -35,6 +35,7 @@ declare global {
     cache?: 'default' | 'no-store' | 'reload' | 'no-cache' | 'force-cache' | 'only-if-cached';
     redirect?: 'follow' | 'error' | 'manual';
     signal?: AbortSignal;
+    keepalive?: boolean;
   }
 
   interface Response {

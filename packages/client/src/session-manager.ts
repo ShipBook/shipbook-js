@@ -25,7 +25,7 @@ import type {
 } from '@shipbook/core';
 import { Login } from './models';
 import type { LoginOptions, LoginResponse, RefreshTokenResponse } from './models';
-import { SBCloudAppender } from './appenders';
+import { SBCloudAppender, TOKEN_REQUEST_ENDED } from './appenders';
 import { CLIENT_VERSION } from './generated';
 
 const defaultConfig: ConfigResponse = {
@@ -78,6 +78,7 @@ class SessionManager {
   appKey?: string;
 
   private isInLoginRequest = false;
+  private isRefreshing = false;
   private configured = false;
   private sdkVersion!: string;
   private pause?: Pause;
@@ -149,8 +150,9 @@ class SessionManager {
       getUser: () => this.user,
       isPaused: () => this.dropsLogs(),
       isBlocked: () => this.isBlocked(),
-      sendRequest: (url, body, method) =>
-        connectionClient.request(url, body, method as HttpMethod)
+      awaitsToken: () => this.isInLoginRequest || this.isRefreshing,
+      sendRequest: (url, body, method, keepalive) =>
+        connectionClient.request(url, body, method as HttpMethod, keepalive)
     });
     appenderFactory.register('SBCloudAppender', SBCloudAppender);
 
@@ -215,13 +217,14 @@ class SessionManager {
     try {
       const loginObj = await this.loginObj.getObj();
       const resp = await connectionClient.request('auth/loginSdk', loginObj, HttpMethod.POST);
-      this.isInLoginRequest = false;
 
       if (resp.ok) {
         const json = await resp.json() as LoginResponse;
         InnerLog.i('Succeeded! : ' + JSON.stringify(json));
         this.token = json.token;
         this.sessionLink = json.sessionLink;
+        // Not before the token is set: a row saved in between would be stored with the login.
+        this.isInLoginRequest = false;
 
         // Set config information
         this.readConfig(json.config);
@@ -246,9 +249,11 @@ class SessionManager {
         return;
       }
     } catch (e) {
-      this.isInLoginRequest = false;
       InnerLog.e('there was an error with the request', e);
       return;
+    } finally {
+      this.isInLoginRequest = false;
+      eventEmitter.emit(TOKEN_REQUEST_ENDED);
     }
   }
 
@@ -375,6 +380,7 @@ class SessionManager {
       appKey: this.loginObj!.appKey
     };
     this.token = undefined;
+    this.isRefreshing = true;
 
     try {
       const resp = await connectionClient.request('auth/refreshSdkToken', refresh, HttpMethod.POST);
@@ -389,6 +395,9 @@ class SessionManager {
     } catch (error) {
       InnerLog.e('Failed to refresh token: network error', error);
       return false;
+    } finally {
+      this.isRefreshing = false;
+      eventEmitter.emit(TOKEN_REQUEST_ENDED);
     }
   }
 

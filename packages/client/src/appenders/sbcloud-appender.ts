@@ -39,6 +39,12 @@ interface SessionData {
 }
 
 const SESSION_DATA = 'session_data';
+// Emitted when a login or a token refresh ends, with a token or without one.
+export const TOKEN_REQUEST_ENDED = 'io.shipbook.ShipBookSDK.tokenRequestEnded';
+// A browser refuses a keepalive request once the bodies still out pass 64 KiB.
+const KEEPALIVE_MAX_BYTES = 60 * 1024;
+// After a failed upload the timer's wait doubles from maxTime up to this, as in the Node SDK.
+const FAILURE_MAX_SECONDS = 300;
 
 /**
  * Dependencies required by SBCloudAppender
@@ -51,7 +57,8 @@ export interface SBCloudAppenderDeps {
   getUser: () => User | undefined;
   isPaused: () => boolean;
   isBlocked: () => boolean;
-  sendRequest: (url: string, body: object, method: string) => Promise<Response>;
+  awaitsToken: () => boolean;
+  sendRequest: (url: string, body: string, method: string, keepalive: boolean) => Promise<Response>;
 }
 
 export default class SBCloudAppender implements BaseAppender {
@@ -62,8 +69,12 @@ export default class SBCloudAppender implements BaseAppender {
   private maxLogSize = 5000;
 
   private flushQueue: BaseLog[] = [];
+  // Saved before its token arrives, a row would be uploaded with the login and become a session of its own.
+  private waitingForToken: StorageData[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private hasLog = false;
+  private failures = 0;
+  private keepaliveBytesOut = 0;
   private unsubscribeBackground?: () => void;
 
   private static _deps: SBCloudAppenderDeps;
@@ -83,15 +94,19 @@ export default class SBCloudAppender implements BaseAppender {
     // Subscribe to background events for flushing
     this.unsubscribeBackground = this.deps.eventManager.onBackground(async () => {
       InnerLog.d('Entered background');
-      await this.send();
+      // The page may be gone before the token comes, so what waits for it is saved as it is.
+      await this.saveWaitingForToken();
+      await this.send(true);
     });
 
     SBCloudAppender.started = true;
 
     this.changeUser = this.changeUser.bind(this);
     this.connected = this.connected.bind(this);
+    this.saveWaitingForToken = this.saveWaitingForToken.bind(this);
     eventEmitter.addListener(USER_CHANGE, this.changeUser);
     eventEmitter.addListener(CONNECTED, this.connected);
+    eventEmitter.addListener(TOKEN_REQUEST_ENDED, this.saveWaitingForToken);
   }
 
   destructor(): void {
@@ -102,6 +117,9 @@ export default class SBCloudAppender implements BaseAppender {
     }
     eventEmitter.removeListener(USER_CHANGE, this.changeUser);
     eventEmitter.removeListener(CONNECTED, this.connected);
+    eventEmitter.removeListener(TOKEN_REQUEST_ENDED, this.saveWaitingForToken);
+    // The configuration a login brings can replace this appender before it hears that the token came.
+    this.saveWaitingForToken();
 
     if (this.timer) {
       clearTimeout(this.timer);
@@ -119,8 +137,9 @@ export default class SBCloudAppender implements BaseAppender {
     }
   }
 
-  private connected(): void {
+  private async connected(): Promise<void> {
     InnerLog.i('Connected!');
+    await this.saveWaitingForToken();
     this.send();
   }
 
@@ -185,40 +204,107 @@ export default class SBCloudAppender implements BaseAppender {
     this.send();
   }
 
-  private async send(): Promise<void> {
+  private async send(leaving = false): Promise<void> {
     InnerLog.d('entered send');
+    // A leaving page sends only what outlives it, and the retry of a failed upload does not.
+    if (leaving && this.failures) return;
 
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
 
-    if (this.deps.isBlocked() || !this.deps.getToken()) return;
+    const token = this.deps.getToken();
+    if (!token) return;
+    if (this.deps.isBlocked()) {
+      // What a failed upload left in storage is tried again once the server takes requests.
+      if (this.failures) this.createTimer();
+      return;
+    }
 
     try {
-      const storageData = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
+      // Before the read, so what is saved during it starts a batch of its own and keeps its session.
       this.hasLog = false;
-      const sessionsData = await this.loadSessionData(storageData);
+      let rows = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
+
+      if (leaving) {
+        // Its upload has to fit a keepalive request: the newest rows go, the older ones wait in storage.
+        const isMarker = (row: StorageData) => row.type === DataType.Token || row.type === DataType.Login;
+        let cut = rows.length;
+        let estimate = this.keepaliveBytesOut + this.byteLength(token);
+        while (cut > 0) {
+          const row = rows[cut - 1];
+          // An exception is sent with its stack parsed, which the stored row does not hold yet.
+          estimate += this.byteLength(JSON.stringify(row)) * (row.type === LogType.Exception ? 4 : 1);
+          if (estimate > KEEPALIVE_MAX_BYTES) break;
+          cut--;
+        }
+        const marker = rows.slice(0, cut).reverse().find(isMarker);
+        // A login makes a session each time it is uploaded, so its rows are never split.
+        if (marker?.type === DataType.Login) {
+          while (cut < rows.length && !isMarker(rows[cut])) cut++;
+        }
+        if (cut > 0) {
+          await this.putBack(rows.slice(0, cut));
+          const newest = rows.slice(cut);
+          rows = marker?.type === DataType.Token && newest.length && !isMarker(newest[0]) ? [marker, ...newest] : newest;
+        }
+      }
+
+      const sessionsData = await this.loadSessionData(rows);
       if (sessionsData.length === 0) return;
 
-      const resp = await this.deps.sendRequest(
-        'sessions/uploadSavedData',
-        sessionsData,
-        'POST'
-      );
-
-      if (resp.ok) {
-        const text = await resp.text();
-        InnerLog.i('got ok of upload ' + text);
-      } else {
-        const text = await resp.text();
-        InnerLog.e('got not ok of upload ' + text);
-        // A server that paused the SDK or is busy did not take the batch, so it stays on the device.
-        if (this.deps.isBlocked()) await this.deps.storage.pushArrayObj(SESSION_DATA, storageData);
+      const body = JSON.stringify(sessionsData);
+      const bytes = this.byteLength(body);
+      // Not after a failure, in case it was the browser that refused the request.
+      const keepalive = !this.failures && this.keepaliveBytesOut + bytes <= KEEPALIVE_MAX_BYTES;
+      if (leaving && !keepalive) {
+        await this.putBack(rows);
+        return;
       }
+
+      let resp: Response | undefined;
+      if (keepalive) this.keepaliveBytesOut += bytes;
+      try {
+        resp = await this.deps.sendRequest('sessions/uploadSavedData', body, 'POST', keepalive);
+      } catch (error) {
+        InnerLog.e('Failed to send session data', error);
+      } finally {
+        if (keepalive) this.keepaliveBytesOut -= bytes;
+      }
+
+      if (resp?.ok) {
+        this.failures = 0;
+        InnerLog.i('got ok of upload ' + await resp.text());
+        return;
+      }
+      if (resp) InnerLog.e('got not ok of upload ' + await resp.text().catch(() => ''));
+      // Any other refusal would be the same the next time, so the batch is dropped.
+      if (resp && resp.status < 500 && resp.status !== 429 && !this.deps.isBlocked() && this.deps.getToken() === token) return;
+
+      // No answer, a busy or failing server, a pause, or a token lost or replaced meanwhile: the batch was not taken, so it stays on the device.
+      this.failures++;
+      await this.putBack(rows);
     } catch (error) {
       InnerLog.e('Failed to send session data', error);
     }
+  }
+
+  // Rows go back behind what was saved since, so the next row saved starts a batch of its own.
+  private async putBack(rows: StorageData[]): Promise<void> {
+    this.hasLog = false;
+    await this.deps.storage.pushArrayObj(SESSION_DATA, rows);
+    this.createTimer();
+  }
+
+  // UTF-8 bytes, the unit of the keepalive limit; a character outside the basic plane is counted high.
+  private byteLength(text: string): number {
+    let bytes = text.length;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code > 0x7f) bytes += code > 0x7ff ? 2 : 1;
+    }
+    return bytes;
   }
 
   private async loadSessionData(storageData: StorageData[]): Promise<SessionData[]> {
@@ -264,9 +350,37 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async saveToStorage(data: BaseLog[] | User): Promise<void> {
+    await this.store(Array.isArray(data)
+      ? data.map(log => ({ type: log.type, data: log }))
+      : [{ type: DataType.User, data }]);
+  }
+
+  // Under the token when it came, with the login when it did not, as a start with no connection always did.
+  private async saveWaitingForToken(): Promise<void> {
+    if (!this.waitingForToken.length) return;
+    const rows = this.waitingForToken;
+    this.waitingForToken = [];
+    // The rows saved before may be under another token.
+    this.hasLog = false;
+    this.createTimer();
+    await this.store(rows, true);
+  }
+
+  private async store(rows: StorageData[], evenWithoutToken = false): Promise<void> {
     const size = await this.deps.storage.arraySize(SESSION_DATA);
     if (size > this.maxLogSize) {
       await this.deps.storage.popAllArrayObj(SESSION_DATA);
+      // The token or login the rows were under went with them.
+      this.hasLog = false;
+    }
+
+    // After the reads above, since a token refresh may start during them.
+    if (!evenWithoutToken && this.deps.awaitsToken()) {
+      this.waitingForToken.push(...rows);
+      if (this.waitingForToken.length > this.maxLogSize) {
+        this.waitingForToken.splice(0, this.waitingForToken.length - this.maxLogSize);
+      }
+      return;
     }
 
     const storageData: StorageData[] = [];
@@ -289,29 +403,15 @@ export default class SBCloudAppender implements BaseAppender {
       }
     }
 
-    if (Array.isArray(data)) {
-      const logs = data as BaseLog[];
-      logs.forEach(log => {
-        storageData.push({
-          type: log.type,
-          data: log
-        });
-      });
-    } else {
-      storageData.push({
-        type: DataType.User,
-        data
-      });
-    }
-
-    await this.deps.storage.pushArrayObj(SESSION_DATA, storageData);
+    await this.deps.storage.pushArrayObj(SESSION_DATA, [...storageData, ...rows]);
   }
 
   private createTimer(): void {
     if (this.timer) return;
+    const seconds = this.failures ? Math.min(this.maxTime * 2 ** this.failures, FAILURE_MAX_SECONDS) : this.maxTime;
     this.timer = setTimeout(() => {
-      this.send();
       this.timer = undefined;
-    }, this.maxTime * 1000);
+      this.send();
+    }, seconds * 1000);
   }
 }
