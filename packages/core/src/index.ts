@@ -32,12 +32,14 @@ export {
   SESSION_LINK_HEADER,
   APP_ID_HEADER,
   SDK_HEADER,
+  CONFIG_VERSION_HEADER,
   PAUSE_HEADER
 } from './models';
 
 export type {
   User,
   ConfigResponse,
+  EventLimits,
   AppenderResponse,
   LoggerResponse,
   RootResponse,

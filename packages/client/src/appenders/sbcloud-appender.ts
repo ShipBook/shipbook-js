@@ -39,6 +39,7 @@ interface SessionData {
 }
 
 const SESSION_DATA = 'session_data';
+export const UPLOAD_URL = 'sessions/uploadSavedData';
 // Emitted when a login or a token refresh ends, with a token or without one.
 export const TOKEN_REQUEST_ENDED = 'io.shipbook.ShipBookSDK.tokenRequestEnded';
 // A browser refuses a keepalive request once the bodies still out pass 64 KiB.
@@ -58,6 +59,9 @@ export interface SBCloudAppenderDeps {
   isPaused: () => boolean;
   isBlocked: () => boolean;
   awaitsToken: () => boolean;
+  isEventClosed: (type: string) => boolean;
+  getEventUploadInterval: () => number | undefined;
+  onUploadAnswer: (body: string) => void;
   sendRequest: (url: string, body: string, method: string, keepalive: boolean) => Promise<Response>;
 }
 
@@ -72,6 +76,8 @@ export default class SBCloudAppender implements BaseAppender {
   // Saved before its token arrives, a row would be uploaded with the login and become a session of its own.
   private waitingForToken: StorageData[] = [];
   private timer?: ReturnType<typeof setTimeout>;
+  private eventTimer?: ReturnType<typeof setTimeout>;
+  private savingEvent?: Promise<void>;
   private hasLog = false;
   private failures = 0;
   private keepaliveBytesOut = 0;
@@ -94,6 +100,8 @@ export default class SBCloudAppender implements BaseAppender {
     // Subscribe to background events for flushing
     this.unsubscribeBackground = this.deps.eventManager.onBackground(async () => {
       InnerLog.d('Entered background');
+      // The event that says the app went to the background is captured just before this and goes with the upload.
+      await this.savingEvent?.catch(() => undefined);
       // The page may be gone before the token comes, so what waits for it is saved as it is.
       await this.saveWaitingForToken();
       await this.send(true);
@@ -125,6 +133,8 @@ export default class SBCloudAppender implements BaseAppender {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    clearTimeout(this.eventTimer);
+    this.eventTimer = undefined;
   }
 
   private changeUser(): void {
@@ -193,10 +203,10 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async pushEvent(event: BaseEvent): Promise<void> {
-    this.flushQueue.push(event);
-    if (this.flushQueue.length > this.flushSize) {
-      this.flushQueue.shift();
-    }
+    // Not through the flush queue, which waits for a log of the flush severity.
+    this.savingEvent = this.saveToStorage([event]);
+    await this.savingEvent;
+    this.createEventTimer();
   }
 
   flush(): void {
@@ -213,8 +223,11 @@ export default class SBCloudAppender implements BaseAppender {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    clearTimeout(this.eventTimer);
+    this.eventTimer = undefined;
 
     const token = this.deps.getToken();
+    const login = this.deps.getLoginObj();
     if (!token) return;
     if (this.deps.isBlocked()) {
       // What a failed upload left in storage is tried again once the server takes requests.
@@ -225,7 +238,8 @@ export default class SBCloudAppender implements BaseAppender {
     try {
       // Before the read, so what is saved during it starts a batch of its own and keeps its session.
       this.hasLog = false;
-      let rows = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
+      const saved = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
+      let rows = saved.filter(row => !this.isEvent(row) || !this.deps.isEventClosed(row.type));
 
       if (leaving) {
         // Its upload has to fit a keepalive request: the newest rows go, the older ones wait in storage.
@@ -266,7 +280,7 @@ export default class SBCloudAppender implements BaseAppender {
       let resp: Response | undefined;
       if (keepalive) this.keepaliveBytesOut += bytes;
       try {
-        resp = await this.deps.sendRequest('sessions/uploadSavedData', body, 'POST', keepalive);
+        resp = await this.deps.sendRequest(UPLOAD_URL, body, 'POST', keepalive);
       } catch (error) {
         InnerLog.e('Failed to send session data', error);
       } finally {
@@ -275,7 +289,10 @@ export default class SBCloudAppender implements BaseAppender {
 
       if (resp?.ok) {
         this.failures = 0;
-        InnerLog.i('got ok of upload ' + await resp.text());
+        const answer = await resp.text();
+        InnerLog.i('got ok of upload ' + answer);
+        // After a logout or a start with another app the answer is about a session that is over.
+        if (answer && this.deps.getLoginObj() === login) this.deps.onUploadAnswer(answer);
         return;
       }
       if (resp) InnerLog.e('got not ok of upload ' + await resp.text().catch(() => ''));
@@ -346,7 +363,12 @@ export default class SBCloudAppender implements BaseAppender {
     }
 
     if (sessionData) sessionsData.push(sessionData);
-    return sessionsData;
+    // A session whose rows were all of closed types has nothing to say.
+    return sessionsData.filter(({ logs, user }) => logs.length || user);
+  }
+
+  private isEvent({ type }: StorageData): boolean {
+    return ![DataType.Token, DataType.Login, DataType.User, LogType.Message, LogType.Exception].some(other => other === type);
   }
 
   private async saveToStorage(data: BaseLog[] | User): Promise<void> {
@@ -369,6 +391,8 @@ export default class SBCloudAppender implements BaseAppender {
   private async store(rows: StorageData[], evenWithoutToken = false): Promise<void> {
     const size = await this.deps.storage.arraySize(SESSION_DATA);
     if (size > this.maxLogSize) {
+      // Only a log may empty a full storage: events must not cost the logs in it.
+      if (rows.every(row => this.isEvent(row))) return;
       await this.deps.storage.popAllArrayObj(SESSION_DATA);
       // The token or login the rows were under went with them.
       this.hasLog = false;
@@ -412,6 +436,16 @@ export default class SBCloudAppender implements BaseAppender {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.send();
+    }, seconds * 1000);
+  }
+
+  private createEventTimer(): void {
+    const seconds = this.deps.getEventUploadInterval();
+    if (this.eventTimer || !seconds) return;
+    this.eventTimer = setTimeout(() => {
+      this.eventTimer = undefined;
+      // After a failed upload the retry's own timer takes the events along, so they don't cut its wait short.
+      if (!this.failures) this.send();
     }, seconds * 1000);
   }
 }

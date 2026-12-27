@@ -9,14 +9,17 @@ import {
   appenderFactory,
   Exception,
   AppEvent,
+  LogType,
   CORE_VERSION,
   SESSION_LINK_HEADER,
   APP_ID_HEADER,
   SDK_HEADER,
+  CONFIG_VERSION_HEADER,
   PAUSE_HEADER
 } from '@shipbook/core';
 import type {
   User,
+  BaseEvent,
   ConfigResponse,
   IStorage,
   IPlatform,
@@ -25,7 +28,7 @@ import type {
 } from '@shipbook/core';
 import { Login } from './models';
 import type { LoginOptions, LoginResponse, RefreshTokenResponse } from './models';
-import { SBCloudAppender, TOKEN_REQUEST_ENDED } from './appenders';
+import { SBCloudAppender, TOKEN_REQUEST_ENDED, UPLOAD_URL } from './appenders';
 import { CLIENT_VERSION } from './generated';
 
 const defaultConfig: ConfigResponse = {
@@ -62,6 +65,7 @@ const PAUSE_KEY = 'pause';
 const MAX_PAUSE_SECONDS = 30 * 24 * 60 * 60;
 const DEFAULT_BACK_OFF_SECONDS = 5 * 60;
 const MAX_BACK_OFF_SECONDS = 60 * 60;
+const MAX_WAITING_EVENTS = 100;
 
 interface Pause {
   appId: string;
@@ -84,6 +88,12 @@ class SessionManager {
   private pause?: Pause;
   private backOffUntil = 0;
   private loginDue = false;
+
+  private config = defaultConfig;
+  // False from a start with no saved config that names events, until the login brings one: events wait for it.
+  private eventsDecided = true;
+  private waitingEvents: BaseEvent[] = [];
+  private sessionEvents = 0;
 
   // Platform adapters
   private storage!: IStorage;
@@ -125,15 +135,19 @@ class SessionManager {
     this.pause = undefined;
     this.backOffUntil = 0;
     this.loginDue = false;
+    this.config = defaultConfig;
+    this.eventsDecided = true;
+    this.waitingEvents = [];
 
     const sdkHeader = `${this.platform.platformName}/${options.platformVersion ?? CLIENT_VERSION}`;
     connectionClient.setDeps({
       getToken: () => this.token,
       refreshToken: () => this.refreshToken(),
       controlPlane: {
-        getHeaders: () => {
+        getHeaders: url => {
           const headers: Record<string, string> = { [SDK_HEADER]: sdkHeader };
           if (this.appId) headers[APP_ID_HEADER] = this.appId;
+          if (url === UPLOAD_URL) headers[CONFIG_VERSION_HEADER] = this.config.version ?? 'none';
           return headers;
         },
         isBlocked: () => this.isBlocked(),
@@ -151,6 +165,12 @@ class SessionManager {
       isPaused: () => this.dropsLogs(),
       isBlocked: () => this.isBlocked(),
       awaitsToken: () => this.isInLoginRequest || this.isRefreshing,
+      isEventClosed: type => this.isEventClosed(type),
+      getEventUploadInterval: () => this.config.limits?.uploadInterval,
+      onUploadAnswer: body => {
+        const { config } = JSON.parse(body) as { config?: ConfigResponse };
+        if (config) this.takeConfig(config);
+      },
       sendRequest: (url, body, method, keepalive) =>
         connectionClient.request(url, body, method as HttpMethod, keepalive)
     });
@@ -170,6 +190,8 @@ class SessionManager {
 
     this.appId = appId;
     this.appKey = appKey;
+    this.eventsDecided = false;
+    this.waitingEvents = [];
     this.loginObj = new Login(appId, appKey, this.platform, this.storage, this.sdkVersion, options);
 
     let pause: Pause | undefined;
@@ -197,6 +219,7 @@ class SessionManager {
       InnerLog.w('cached config is corrupt, deleting it and falling back to the default config', e);
       await this.storage.removeItem('config');
     }
+    this.eventsDecided = !!config?.events;
     this.readConfig(config ?? defaultConfig);
 
     return this.innerLogin();
@@ -213,6 +236,7 @@ class SessionManager {
     this.loginDue = false;
     this.token = undefined;
     this.sessionLink = undefined;
+    this.sessionEvents = 0;
 
     try {
       const loginObj = await this.loginObj.getObj();
@@ -226,11 +250,8 @@ class SessionManager {
         // Not before the token is set: a row saved in between would be stored with the login.
         this.isInLoginRequest = false;
 
-        // Set config information
-        this.readConfig(json.config);
+        this.takeConfig(json.config);
         eventEmitter.emit(CONNECTED);
-
-        this.storage.setObj('config', json.config);
 
         return json.sessionUrl;
       }
@@ -305,16 +326,49 @@ class SessionManager {
     return /^\d+$/.test(value) ? Number(value) : 0;
   }
 
+  // Undefined from a Custom app that saved no configuration: logs keep the config they have, and events are closed.
+  private takeConfig(config?: ConfigResponse): void {
+    this.eventsDecided = true;
+    this.readConfig(config ?? { ...this.config, events: undefined, limits: undefined, version: undefined });
+    if (config) this.storage.setObj('config', config);
+  }
+
   private readConfig(config: ConfigResponse): void {
+    this.config = config;
     if (!config.exceptionReportDisabled) {
       this.startExceptionHandler();
     }
-    if (!config.eventLoggingDisabled) {
-      this.enableAppState();
-    } else {
+    if (this.isEventClosed(LogType.AppEvent)) {
       this.removeAppState();
+    } else {
+      this.enableAppState();
     }
     logManager.config(config);
+
+    if (!this.eventsDecided) return;
+    const events = this.waitingEvents;
+    this.waitingEvents = [];
+    events.forEach(event => this.captureEvent(event));
+  }
+
+  private isEventClosed(type: string): boolean {
+    const { events, limits, eventLoggingDisabled } = this.config;
+    // App events are the only ones the SDK captures by itself.
+    if (type === LogType.AppEvent && eventLoggingDisabled) return true;
+    if (!this.eventsDecided) return false;
+    return events?.[type] !== true || !limits?.eventsPerSession || !limits.uploadInterval;
+  }
+
+  captureEvent(event: BaseEvent): void {
+    if (this.dropsLogs() || this.isEventClosed(event.type)) return;
+    if (!this.eventsDecided) {
+      this.waitingEvents.push(event);
+      if (this.waitingEvents.length > MAX_WAITING_EVENTS) this.waitingEvents.shift();
+      return;
+    }
+    if (this.sessionEvents >= this.config.limits!.eventsPerSession!) return;
+    this.sessionEvents++;
+    logManager.push(event);
   }
 
   private startExceptionHandler(): void {
@@ -332,8 +386,7 @@ class SessionManager {
 
     this.appStateUnsubscribe = this.eventManager.onStateChange?.((state) => {
       const orientation = this.eventManager.getOrientation?.() ?? 'unknown';
-      const event = new AppEvent('change', state, orientation);
-      logManager.push(event);
+      this.captureEvent(new AppEvent('change', state, orientation));
     });
   }
 

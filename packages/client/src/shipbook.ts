@@ -115,8 +115,7 @@ export default class Shipbook {
    * @param name The screen name
    */
   static screen(name: string): void {
-    const event = new ScreenEvent(name);
-    logManager.push(event);
+    sessionManager.captureEvent(new ScreenEvent(name));
   }
 
   /**
