@@ -3,6 +3,8 @@ export interface ConfigResponse {
   eventLoggingDisabled?: boolean;
   exceptionReportDisabled?: boolean;
   configRefreshInterval?: number;
+  // By the row's LogType; a type that is not named is closed. The server may name types this SDK does not know.
+  events?: Record<string, boolean>;
 
   appenders: AppenderResponse[];
   loggers: LoggerResponse[];
