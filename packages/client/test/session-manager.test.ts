@@ -1384,6 +1384,8 @@ describe('SDK control plane', () => {
       test('a hidden page takes the waiting events with it, and the event that it was hidden', async () => {
         await startWith(openConfig);
         await screen('Home');
+        // As IndexedDB does, answers after the hidden page has asked for the upload.
+        jest.spyOn(storage, 'arraySize').mockImplementationOnce(() => new Promise(resolve => setImmediate(() => resolve(1))));
         changeState('background');
         backgroundCallbacks.forEach(callback => callback());
         await settle();
