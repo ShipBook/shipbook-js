@@ -1163,6 +1163,29 @@ describe('SDK control plane', () => {
         expect(await storage.getObj('config')).toEqual(changed);
       });
 
+      test('follows a 401 that names TokenExpired in its body only (an empty status text, as over HTTP/2), and the upload goes again with the new token', async () => {
+        const changed = { ...openConfig, events: { screenEvent: true, appEvent: false } };
+        await startWith(openConfig);
+        await log('first');
+        fetchSpy
+          .mockImplementationOnce(async () => new Response(JSON.stringify({ name: 'TokenExpired', message: 'Token Expired' }), { status: 401, statusText: '' }))
+          .mockImplementationOnce(async () => renewed(changed));
+        await flush();
+
+        expect(requestedPaths()).toEqual(['auth/loginSdk', 'sessions/uploadSavedData', 'auth/refreshSdkToken', 'sessions/uploadSavedData']);
+        expect(headersOf(1).get('Authorization')).toBe('Bearer token');
+        expect(headersOf(3).get('Authorization')).toBe('Bearer token2');
+        expect(sessionManager.token).toBe('token2');
+        expect(await storage.getObj('config')).toEqual(changed);
+
+        changeState('active');
+        await screen('Home');
+        await wait(INTERVAL);
+
+        expect(uploadedMessages()).toEqual(['first', 'first', 'Home']);
+        expect(storedMessages()).toEqual([]);
+      });
+
       test('applies its loggers too', async () => {
         await startWith(openConfig);
         await renew({ ...openConfig, loggers: [{ ...cloudConfig.loggers[0], severity: 'Error' }] });
