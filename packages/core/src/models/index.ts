@@ -10,7 +10,6 @@ export { Severity, SeverityUtil } from './severity';
 export type { default as User } from './user';
 export type { 
   ConfigResponse, 
-  EventLimits,
   AppenderResponse, 
   LoggerResponse, 
   RootResponse 

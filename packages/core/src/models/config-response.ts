@@ -5,16 +5,10 @@ export interface ConfigResponse {
   configRefreshInterval?: number;
   // By the row's LogType; a type that is not named is closed. The server may name types this SDK does not know.
   events?: Record<string, boolean>;
-  limits?: EventLimits;
 
   appenders: AppenderResponse[];
   loggers: LoggerResponse[];
   root?: RootResponse;
-}
-
-export interface EventLimits {
-  eventsPerSession?: number;
-  uploadInterval?: number; // seconds
 }
 
 export interface AppenderResponse {

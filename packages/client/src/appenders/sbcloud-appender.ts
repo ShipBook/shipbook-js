@@ -39,12 +39,16 @@ interface SessionData {
 }
 
 const SESSION_DATA = 'session_data';
+// Emitted when a login starts: what is captured from here on belongs to a new session.
+export const LOGIN_STARTED = 'io.shipbook.ShipBookSDK.loginStarted';
 // Emitted when a login or a token refresh ends, with a token or without one.
 export const TOKEN_REQUEST_ENDED = 'io.shipbook.ShipBookSDK.tokenRequestEnded';
 // A browser refuses a keepalive request once the bodies still out pass 64 KiB.
 const KEEPALIVE_MAX_BYTES = 60 * 1024;
 // After a failed upload the timer's wait doubles from maxTime up to this, as in the Node SDK.
 const FAILURE_MAX_SECONDS = 300;
+const DEFAULT_MAX_EVENT_TIME = 30; // seconds
+const DEFAULT_MAX_SESSION_EVENTS = 2000;
 
 /**
  * Dependencies required by SBCloudAppender
@@ -59,7 +63,6 @@ export interface SBCloudAppenderDeps {
   isBlocked: () => boolean;
   awaitsToken: () => boolean;
   isEventClosed: (type: string) => boolean;
-  getEventUploadInterval: () => number | undefined;
   sendRequest: (url: string, body: string, method: string, keepalive: boolean) => Promise<Response>;
 }
 
@@ -69,6 +72,8 @@ export default class SBCloudAppender implements BaseAppender {
   private flushSeverity = Severity.Verbose;
   private flushSize = 1000;
   private maxLogSize = 5000;
+  private maxEventTime = DEFAULT_MAX_EVENT_TIME;
+  private maxSessionEvents = DEFAULT_MAX_SESSION_EVENTS;
 
   private flushQueue: BaseLog[] = [];
   // Saved before its token arrives, a row would be uploaded with the login and become a session of its own.
@@ -77,6 +82,7 @@ export default class SBCloudAppender implements BaseAppender {
   private eventTimer?: ReturnType<typeof setTimeout>;
   private savingEvent?: Promise<void>;
   private hasLog = false;
+  private sessionEvents = 0;
   private failures = 0;
   private keepaliveBytesOut = 0;
   private removed = false;
@@ -109,9 +115,11 @@ export default class SBCloudAppender implements BaseAppender {
     SBCloudAppender.started = true;
 
     this.changeUser = this.changeUser.bind(this);
+    this.loginStarted = this.loginStarted.bind(this);
     this.connected = this.connected.bind(this);
     this.saveWaitingForToken = this.saveWaitingForToken.bind(this);
     eventEmitter.addListener(USER_CHANGE, this.changeUser);
+    eventEmitter.addListener(LOGIN_STARTED, this.loginStarted);
     eventEmitter.addListener(CONNECTED, this.connected);
     eventEmitter.addListener(TOKEN_REQUEST_ENDED, this.saveWaitingForToken);
   }
@@ -124,6 +132,7 @@ export default class SBCloudAppender implements BaseAppender {
       this.unsubscribeBackground = undefined;
     }
     eventEmitter.removeListener(USER_CHANGE, this.changeUser);
+    eventEmitter.removeListener(LOGIN_STARTED, this.loginStarted);
     eventEmitter.removeListener(CONNECTED, this.connected);
     eventEmitter.removeListener(TOKEN_REQUEST_ENDED, this.saveWaitingForToken);
     // The configuration a login brings can replace this appender before it hears that the token came.
@@ -147,6 +156,10 @@ export default class SBCloudAppender implements BaseAppender {
     }
   }
 
+  private loginStarted(): void {
+    this.sessionEvents = 0;
+  }
+
   private async connected(): Promise<void> {
     InnerLog.i('Connected!');
     await this.saveWaitingForToken();
@@ -154,12 +167,18 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   update(config?: ConfigResponse): void {
+    this.maxEventTime = this.positive(config?.maxEventTime) ?? DEFAULT_MAX_EVENT_TIME;
+    this.maxSessionEvents = this.positive(config?.maxSessionEvents) ?? DEFAULT_MAX_SESSION_EVENTS;
     if (!config) return;
     this.maxTime = (config.maxTime as number) ?? this.maxTime;
     this.flushSeverity = config.flushSeverity
       ? Severity[config.flushSeverity as keyof typeof Severity]
       : this.flushSeverity;
     this.flushSize = (config.flushSize as number) ?? this.flushSize;
+  }
+
+  private positive(value: unknown): number | undefined {
+    return typeof value === 'number' && value > 0 ? value : undefined;
   }
 
   async push(log: BaseLog): Promise<void> {
@@ -203,6 +222,8 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async pushEvent(event: BaseEvent): Promise<void> {
+    if (this.sessionEvents >= this.maxSessionEvents) return;
+    this.sessionEvents++;
     // Not through the flush queue, which waits for a log of the flush severity.
     this.savingEvent = this.saveToStorage([event]);
     await this.savingEvent;
@@ -437,12 +458,11 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private createEventTimer(): void {
-    const seconds = this.deps.getEventUploadInterval();
-    if (this.eventTimer || this.removed || !seconds) return;
+    if (this.eventTimer || this.removed) return;
     this.eventTimer = setTimeout(() => {
       this.eventTimer = undefined;
       // After a failed upload the retry's own timer takes the events along, so they don't cut its wait short.
       if (!this.failures) this.send();
-    }, seconds * 1000);
+    }, this.maxEventTime * 1000);
   }
 }

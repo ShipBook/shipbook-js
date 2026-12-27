@@ -27,7 +27,7 @@ import type {
 } from '@shipbook/core';
 import { Login } from './models';
 import type { LoginOptions, LoginResponse, RefreshTokenResponse } from './models';
-import { SBCloudAppender, TOKEN_REQUEST_ENDED } from './appenders';
+import { SBCloudAppender, LOGIN_STARTED, TOKEN_REQUEST_ENDED } from './appenders';
 import { CLIENT_VERSION } from './generated';
 
 const defaultConfig: ConfigResponse = {
@@ -92,7 +92,6 @@ class SessionManager {
   // False from a start with no saved config that names events, until the login brings one: events wait for it.
   private eventsDecided = true;
   private waitingEvents: BaseEvent[] = [];
-  private sessionEvents = 0;
 
   // Platform adapters
   private storage!: IStorage;
@@ -164,7 +163,6 @@ class SessionManager {
       isBlocked: () => this.isBlocked(),
       awaitsToken: () => this.isInLoginRequest || this.isRefreshing,
       isEventClosed: type => this.isEventClosed(type),
-      getEventUploadInterval: () => this.config.limits?.uploadInterval,
       sendRequest: (url, body, method, keepalive) =>
         connectionClient.request(url, body, method as HttpMethod, keepalive)
     });
@@ -230,7 +228,7 @@ class SessionManager {
     this.loginDue = false;
     this.token = undefined;
     this.sessionLink = undefined;
-    this.sessionEvents = 0;
+    eventEmitter.emit(LOGIN_STARTED);
 
     try {
       const loginObj = await this.loginObj.getObj();
@@ -323,7 +321,7 @@ class SessionManager {
   // Undefined from a Custom app that saved no configuration: logs keep the config they have, and events are closed.
   private takeConfig(config?: ConfigResponse): void {
     this.eventsDecided = true;
-    this.readConfig(config ?? { ...this.config, events: undefined, limits: undefined });
+    this.readConfig(config ?? { ...this.config, events: undefined });
     if (config) this.storage.setObj('config', config);
   }
 
@@ -346,11 +344,11 @@ class SessionManager {
   }
 
   private isEventClosed(type: string): boolean {
-    const { events, limits, eventLoggingDisabled } = this.config;
+    const { events, eventLoggingDisabled } = this.config;
     // App events are the only ones the SDK captures by itself.
     if (type === LogType.AppEvent && eventLoggingDisabled) return true;
     if (!this.eventsDecided) return false;
-    return events?.[type] !== true || !limits?.eventsPerSession || !limits.uploadInterval;
+    return events?.[type] !== true;
   }
 
   captureEvent(event: BaseEvent): void {
@@ -360,8 +358,6 @@ class SessionManager {
       if (this.waitingEvents.length > MAX_WAITING_EVENTS) this.waitingEvents.shift();
       return;
     }
-    if (this.sessionEvents >= this.config.limits!.eventsPerSession!) return;
-    this.sessionEvents++;
     logManager.push(event);
   }
 

@@ -38,7 +38,6 @@ export {
 export type {
   User,
   ConfigResponse,
-  EventLimits,
   AppenderResponse,
   LoggerResponse,
   RootResponse,

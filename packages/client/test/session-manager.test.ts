@@ -1029,10 +1029,12 @@ describe('SDK control plane', () => {
 
   describe('the events config', () => {
     const INTERVAL = 30 * 1000;
-    const limits = { eventsPerSession: 2000, uploadInterval: 30 };
-    const openConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: true, appEvent: true }, limits };
-    const closedConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: false, appEvent: false }, limits };
-    const offConfig: ConfigResponse = { appenders: [], loggers: [], events: {}, limits };
+    const openConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: true, appEvent: true } };
+    const closedConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: false, appEvent: false } };
+    const offConfig: ConfigResponse = { appenders: [], loggers: [], events: {} };
+
+    const withCloud = (settings: Record<string, unknown>): ConfigResponse =>
+      ({ ...openConfig, appenders: [{ ...cloudConfig.appenders[0], config: { ...cloudConfig.appenders[0].config, ...settings } }] });
 
     const serve = (config?: ConfigResponse) => {
       fetchSpy.mockImplementation(async url =>
@@ -1071,21 +1073,15 @@ describe('SDK control plane', () => {
       jest.useRealTimers();
     });
 
-    const without = (...keys: string[]) =>
-      Object.fromEntries(Object.entries(openConfig).filter(([key]) => !keys.includes(key))) as unknown as ConfigResponse;
-
     test.each<[string, ConfigResponse | undefined, string[]]>([
       ['that opens both types', openConfig, ['Home', 'active']],
       ['that closes one type', { ...openConfig, events: { screenEvent: true, appEvent: false } }, ['Home']],
       ['that does not name one type', { ...openConfig, events: { appEvent: true } }, ['active']],
-      ['with types and fields this SDK does not know', { ...openConfig, events: { screenEvent: true, futureEvent: true }, version: 'v1', future: { a: 1 } }, ['Home']],
+      ['with types and fields this SDK does not know', { ...openConfig, events: { screenEvent: true, futureEvent: true }, limits: { eventsPerSession: 0 }, version: 'v1', future: { a: 1 } }, ['Home']],
       ['whose value for a type is not true', { ...openConfig, events: { screenEvent: 'yes' as unknown as boolean } }, []],
       ['that turns automatic events off', { ...openConfig, eventLoggingDisabled: true }, ['Home']],
       ['with no type', { ...openConfig, events: {} }, []],
-      ['without events', without('events'), []],
-      ['without limits', without('limits'), []],
-      ['without the limit per session', { ...openConfig, limits: { uploadInterval: 30 } }, []],
-      ['without the upload interval', { ...openConfig, limits: { eventsPerSession: 2000 } }, []]
+      ['without events', cloudConfig, []]
     ])('a config %s decides which events are sent, and never the logs', async (_name, config, events) => {
       await startWith(config);
       await screen('Home');
@@ -1414,8 +1410,53 @@ describe('SDK control plane', () => {
         expect(uploads()).toHaveLength(1);
       });
 
+      test('the cloud appender\'s maxEventTime changes the wait, and a renewal without it brings the default back', async () => {
+        await startWith(withCloud({ maxEventTime: 10 }));
+        await screen('Home');
+        await wait(10 * 1000 - 1);
+        expect(uploads()).toHaveLength(0);
+        await wait(1);
+        expect(uploadedMessages()).toEqual(['Home']);
+
+        await renew(openConfig);
+        await screen('Settings');
+        await wait(INTERVAL - 1);
+        expect(uploads()).toHaveLength(1);
+        await wait(1);
+        expect(uploadedMessages()).toEqual(['Home', 'Settings']);
+      });
+
+      test.each<[string, Record<string, unknown>]>([
+        ['with no setting', {}],
+        ['with 0', { maxEventTime: 0, maxSessionEvents: 0 }],
+        ['with a negative number', { maxEventTime: -1, maxSessionEvents: -1 }],
+        ['with a text', { maxEventTime: '10', maxSessionEvents: '3' }],
+        ['with null', { maxEventTime: null, maxSessionEvents: null }]
+      ])('%s events go up every 30 seconds, 2,000 in a session', async (_name, settings) => {
+        await startWith(withCloud(settings));
+        await screen(...Array.from({ length: 2001 }, (_, index) => String(index + 1)));
+        await wait(INTERVAL - 1);
+        expect(uploads()).toHaveLength(0);
+
+        await wait(1);
+        const messages = uploadedMessages();
+        expect([messages.length, messages[1999]]).toEqual([2000, '2000']);
+      });
+
+      test('events that waited for the first config count in the session', async () => {
+        await storage.removeItem('config');
+        serve(withCloud({ maxSessionEvents: 3 }));
+        const started = Shipbook.start('app1', 'key1');
+        await screen('1', '2');
+        await started;
+        await screen('3', '4');
+        await wait(INTERVAL);
+
+        expect(uploadedMessages()).toEqual(['1', '2', '3']);
+      });
+
       test('a session sends at most its limit of events, also after a renewal; logs do not count, and the next session starts over', async () => {
-        const capped = { ...openConfig, limits: { eventsPerSession: 3, uploadInterval: 30 } };
+        const capped = withCloud({ maxSessionEvents: 3 });
         await startWith(capped);
         await log('log 1');
         await screen('1', '2');
@@ -1582,7 +1623,7 @@ describe('SDK control plane', () => {
     test('gets an event only when the config opens its type', async () => {
       const pushed = async (events: Record<string, boolean>, appKey: string) => {
         fetchSpy.mockImplementation(async () =>
-          loginOk(SESSION_URL, { ...analyticsConfig, events, limits: { eventsPerSession: 10, uploadInterval: 30 } }));
+          loginOk(SESSION_URL, { ...analyticsConfig, events }));
         await Shipbook.start('app1', appKey);
         const push = jest.spyOn(AnalyticsAppender.created[0], 'push').mockClear();
         Shipbook.screen('Home');
