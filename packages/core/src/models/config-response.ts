@@ -6,8 +6,6 @@ export interface ConfigResponse {
   // By the row's LogType; a type that is not named is closed. The server may name types this SDK does not know.
   events?: Record<string, boolean>;
   limits?: EventLimits;
-  // Names this exact config; only ever compared for equality.
-  version?: string;
 
   appenders: AppenderResponse[];
   loggers: LoggerResponse[];

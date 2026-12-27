@@ -39,7 +39,6 @@ interface SessionData {
 }
 
 const SESSION_DATA = 'session_data';
-export const UPLOAD_URL = 'sessions/uploadSavedData';
 // Emitted when a login or a token refresh ends, with a token or without one.
 export const TOKEN_REQUEST_ENDED = 'io.shipbook.ShipBookSDK.tokenRequestEnded';
 // A browser refuses a keepalive request once the bodies still out pass 64 KiB.
@@ -61,7 +60,6 @@ export interface SBCloudAppenderDeps {
   awaitsToken: () => boolean;
   isEventClosed: (type: string) => boolean;
   getEventUploadInterval: () => number | undefined;
-  onUploadAnswer: (body: string) => void;
   sendRequest: (url: string, body: string, method: string, keepalive: boolean) => Promise<Response>;
 }
 
@@ -81,6 +79,7 @@ export default class SBCloudAppender implements BaseAppender {
   private hasLog = false;
   private failures = 0;
   private keepaliveBytesOut = 0;
+  private removed = false;
   private unsubscribeBackground?: () => void;
 
   private static _deps: SBCloudAppenderDeps;
@@ -119,6 +118,7 @@ export default class SBCloudAppender implements BaseAppender {
 
   destructor(): void {
     InnerLog.d('destructor called');
+    this.removed = true;
     if (this.unsubscribeBackground) {
       this.unsubscribeBackground();
       this.unsubscribeBackground = undefined;
@@ -227,7 +227,6 @@ export default class SBCloudAppender implements BaseAppender {
     this.eventTimer = undefined;
 
     const token = this.deps.getToken();
-    const login = this.deps.getLoginObj();
     if (!token) return;
     if (this.deps.isBlocked()) {
       // What a failed upload left in storage is tried again once the server takes requests.
@@ -280,7 +279,7 @@ export default class SBCloudAppender implements BaseAppender {
       let resp: Response | undefined;
       if (keepalive) this.keepaliveBytesOut += bytes;
       try {
-        resp = await this.deps.sendRequest(UPLOAD_URL, body, 'POST', keepalive);
+        resp = await this.deps.sendRequest('sessions/uploadSavedData', body, 'POST', keepalive);
       } catch (error) {
         InnerLog.e('Failed to send session data', error);
       } finally {
@@ -289,10 +288,7 @@ export default class SBCloudAppender implements BaseAppender {
 
       if (resp?.ok) {
         this.failures = 0;
-        const answer = await resp.text();
-        InnerLog.i('got ok of upload ' + answer);
-        // After a logout or a start with another app the answer is about a session that is over.
-        if (answer && this.deps.getLoginObj() === login) this.deps.onUploadAnswer(answer);
+        InnerLog.i('got ok of upload ' + await resp.text());
         return;
       }
       if (resp) InnerLog.e('got not ok of upload ' + await resp.text().catch(() => ''));
@@ -431,7 +427,8 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private createTimer(): void {
-    if (this.timer) return;
+    // A renewal can bring the Off config in the middle of an upload; what that upload leaves waits for the next start.
+    if (this.timer || this.removed) return;
     const seconds = this.failures ? Math.min(this.maxTime * 2 ** this.failures, FAILURE_MAX_SECONDS) : this.maxTime;
     this.timer = setTimeout(() => {
       this.timer = undefined;
@@ -441,7 +438,7 @@ export default class SBCloudAppender implements BaseAppender {
 
   private createEventTimer(): void {
     const seconds = this.deps.getEventUploadInterval();
-    if (this.eventTimer || !seconds) return;
+    if (this.eventTimer || this.removed || !seconds) return;
     this.eventTimer = setTimeout(() => {
       this.eventTimer = undefined;
       // After a failed upload the retry's own timer takes the events along, so they don't cut its wait short.

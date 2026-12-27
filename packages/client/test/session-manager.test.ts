@@ -7,7 +7,6 @@ import {
   CORE_VERSION,
   APP_ID_HEADER,
   SDK_HEADER,
-  CONFIG_VERSION_HEADER,
   PAUSE_HEADER,
   SESSION_LINK_HEADER
 } from '@shipbook/core';
@@ -190,14 +189,19 @@ describe('SDK control plane', () => {
       }
     });
 
-    test('only an upload names the config version, and it is none for a config without one', async () => {
+    test('an upload carries no other header of the SDK, and what it answers is ignored', async () => {
       await Shipbook.start('app1', 'key1');
-      Shipbook.getLogger('test').e('boom');
-      await settle();
-      await flush();
+      fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ config: customConfig })));
+      for (const message of ['first', 'second']) {
+        Shipbook.getLogger('test').e(message);
+        await settle();
+        Shipbook.flush();
+        await settle();
+      }
 
-      expect(requestedPaths()).toEqual(['auth/loginSdk', 'sessions/uploadSavedData']);
-      expect([0, 1].map(call => headersOf(call).get(CONFIG_VERSION_HEADER))).toEqual([null, 'none']);
+      expect([...headersOf(1).keys()].sort()).toEqual(['authorization', 'content-type', APP_ID_HEADER, SDK_HEADER].sort());
+      expect(uploadedMessages()).toEqual(['first', 'second']);
+      expect(await storage.getObj('config')).toEqual(cloudConfig);
     });
 
     test('a request before start carries the SDK header and no app id', async () => {
@@ -1026,21 +1030,25 @@ describe('SDK control plane', () => {
   describe('the events config', () => {
     const INTERVAL = 30 * 1000;
     const limits = { eventsPerSession: 2000, uploadInterval: 30 };
-    const openConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: true, appEvent: true }, limits, version: 'v1' };
-    const closedConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: false, appEvent: false }, limits, version: 'v2' };
+    const openConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: true, appEvent: true }, limits };
+    const closedConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: false, appEvent: false }, limits };
+    const offConfig: ConfigResponse = { appenders: [], loggers: [], events: {}, limits };
 
-    // Every login gets this config; each upload gets the next body, and the empty one once they run out.
-    const serve = (config: ConfigResponse | undefined, ...answers: (string | { config: ConfigResponse })[]) => {
-      fetchSpy.mockImplementation(async url => {
-        if (!isUpload(url)) return new Response(JSON.stringify({ token: 'token', sessionUrl: SESSION_URL, config }));
-        const answer = answers.shift() ?? '';
-        return new Response(typeof answer === 'string' ? answer : JSON.stringify(answer));
-      });
+    const serve = (config?: ConfigResponse) => {
+      fetchSpy.mockImplementation(async url =>
+        new Response(isUpload(url) ? '' : JSON.stringify({ token: 'token', sessionUrl: SESSION_URL, config })));
     };
-    const startWith = async (config: ConfigResponse | undefined, ...answers: (string | { config: ConfigResponse })[]) => {
-      serve(config, ...answers);
+    const startWith = async (config?: ConfigResponse) => {
+      serve(config);
       return Shipbook.start('app1', 'key1');
     };
+    const renewed = (config?: ConfigResponse) => new Response(JSON.stringify({ token: 'token2', config }));
+    const renew = async (config?: ConfigResponse) => {
+      fetchSpy.mockImplementationOnce(async () => renewed(config));
+      expect(await sessionManager.refreshToken()).toBe(true);
+    };
+    const tokenExpired = async () =>
+      new Response(JSON.stringify({ name: 'TokenExpired' }), { status: 401, statusText: 'TokenExpired' });
     const screen = async (...names: string[]) => {
       names.forEach(name => Shipbook.screen(name));
       await settle();
@@ -1050,8 +1058,6 @@ describe('SDK control plane', () => {
       await settle();
     };
     const changeState = (state: AppState) => stateCallbacks.forEach(callback => callback(state));
-    const versions = () => uploads().map(init => (init.headers as Headers).get(CONFIG_VERSION_HEADER));
-    const logins = () => requestedPaths().filter(path => path === 'auth/loginSdk').length;
     const restart = () => {
       logManager.config({ appenders: [], loggers: [] });
       Shipbook.init({ storage, platform, eventManager, exceptionHandler, platformVersion: '1.2.3' });
@@ -1072,7 +1078,7 @@ describe('SDK control plane', () => {
       ['that opens both types', openConfig, ['Home', 'active']],
       ['that closes one type', { ...openConfig, events: { screenEvent: true, appEvent: false } }, ['Home']],
       ['that does not name one type', { ...openConfig, events: { appEvent: true } }, ['active']],
-      ['with types and fields this SDK does not know', { ...openConfig, events: { screenEvent: true, futureEvent: true }, future: { a: 1 } }, ['Home']],
+      ['with types and fields this SDK does not know', { ...openConfig, events: { screenEvent: true, futureEvent: true }, version: 'v1', future: { a: 1 } }, ['Home']],
       ['whose value for a type is not true', { ...openConfig, events: { screenEvent: 'yes' as unknown as boolean } }, []],
       ['that turns automatic events off', { ...openConfig, eventLoggingDisabled: true }, ['Home']],
       ['with no type', { ...openConfig, events: {} }, []],
@@ -1102,128 +1108,173 @@ describe('SDK control plane', () => {
       await wait(INTERVAL);
 
       expect(uploadedMessages()).toEqual(['a log']);
-      expect(versions()).toEqual(['none']);
     });
 
-    describe('an upload answered with a new config', () => {
-      test('applies it, saves it and names its version from the next upload on, in the same session', async () => {
-        const changed = { ...openConfig, events: { screenEvent: true, appEvent: false }, version: 'v2' };
-        await startWith(openConfig, '', { config: changed });
-        for (const message of ['first', 'second', 'third']) {
-          await log(message);
-          await flush();
-        }
+    describe('a token renewal', () => {
+      test('applies and saves the config it brings, with no login and in the same session', async () => {
+        const changed = { ...openConfig, events: { screenEvent: true, appEvent: false } };
+        await startWith(openConfig);
+        await log('first');
+        fetchSpy.mockImplementationOnce(tokenExpired).mockImplementationOnce(async () => renewed(changed));
+        await flush();
         changeState('active');
         await screen('Home');
         await wait(INTERVAL);
 
-        expect(versions()).toEqual(['v1', 'v1', 'v2', 'v2']);
-        expect(uploadedMessages()).toEqual(['first', 'second', 'third', 'Home']);
+        expect(requestedPaths()).toEqual([
+          'auth/loginSdk', 'sessions/uploadSavedData', 'auth/refreshSdkToken', 'sessions/uploadSavedData', 'sessions/uploadSavedData'
+        ]);
+        expect(uploadedSessions()).toEqual([
+          { token: 'token', logs: ['first'] },
+          { token: 'token', logs: ['first'] },
+          { token: 'token2', logs: ['Home'] }
+        ]);
         expect(await storage.getObj('config')).toEqual(changed);
-        expect(logins()).toBe(1);
-        expect(new Set(uploadedSessions().map(session => session.token))).toEqual(new Set(['token']));
       });
 
-      test('applies its loggers and appenders too', async () => {
-        await startWith(openConfig, { config: { ...openConfig, loggers: [{ ...cloudConfig.loggers[0], severity: 'Error' }], version: 'v2' } });
-        await log('first');
-        await flush();
+      test('applies its loggers too', async () => {
+        await startWith(openConfig);
+        await renew({ ...openConfig, loggers: [{ ...cloudConfig.loggers[0], severity: 'Error' }] });
         Shipbook.getLogger('test').i('info is off now');
-        await log('second');
+        await log('an error');
         await flush();
 
-        expect(uploadedMessages()).toEqual(['first', 'second']);
+        expect(uploadedMessages()).toEqual(['an error']);
       });
 
-      test.each(['', '{}', 'not json'])('keeps the config when the body is "%s"', async body => {
-        await startWith(openConfig, body);
-        await log('first');
-        await flush();
-        await screen('Home');
-        await wait(INTERVAL);
-
-        expect(versions()).toEqual(['v1', 'v1']);
-        expect(uploadedMessages()).toEqual(['first', 'Home']);
-        expect(await storage.getObj('config')).toEqual(openConfig);
-      });
-
-      test('that closes a type stops it at once and drops its unsent rows; one that opens it starts it, with no new session', async () => {
-        await startWith(openConfig, '', '', { config: openConfig });
-        const server = fetchSpy.getMockImplementation()!;
-        fetchSpy.mockImplementationOnce(async () => {
-          await screen('captured while the upload is out');
-          await log('a log written while the upload is out');
-          return new Response(JSON.stringify({ config: closedConfig }));
-        });
-        await screen('Home');
-        await wait(INTERVAL);
+      test('that brings the same config keeps the logs that wait for the flush severity', async () => {
+        const config = { ...openConfig, appenders: [{ ...cloudConfig.appenders[0], config: { maxTime: 5, flushSeverity: 'Warning' } }] };
+        await startWith(config);
+        Shipbook.getLogger('test').i('context');
         await settle();
-        expect(storedMessages()).toEqual(['captured while the upload is out', 'a log written while the upload is out']);
+        await renew(config);
+        await log('boom');
+        await flush();
 
-        fetchSpy.mockImplementation(server);
+        expect(uploadedMessages()).toEqual(['context', 'boom']);
+      });
+
+      test('that opens a type starts it', async () => {
+        await startWith(closedConfig);
+        await screen('closed');
+        changeState('inactive');
+        await renew(openConfig);
+        await screen('open');
+        changeState('active');
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedMessages()).toEqual(['open', 'active']);
+      });
+
+      test('that closes a type stops it at once and drops its unsent rows, not the logs', async () => {
+        await startWith(openConfig);
+        await screen('unsent');
+        await log('a log');
+        await renew(closedConfig);
+        expect(storedMessages()).toEqual(['unsent', 'a log']);
+
         await screen('closed');
         changeState('active');
         await flush();
-        expect(uploadedMessages()).toEqual(['Home', 'a log written while the upload is out']);
-        expect(await storage.arraySize('session_data')).toBe(0);
 
-        for (const message of ['second', 'third']) {
-          await log(message);
-          await flush();
-        }
-        await screen('open again');
-        changeState('active');
-        await settle();
-        await wait(INTERVAL);
-        expect(uploadedMessages().slice(2)).toEqual(['second', 'third', 'open again', 'active']);
-        expect(versions()).toEqual(['v1', 'v2', 'v2', 'v2', 'v1']);
-        expect(logins()).toBe(1);
-      });
-
-      test('uploads nothing when only rows of closed types were left', async () => {
-        await startWith(openConfig);
-        fetchSpy.mockImplementationOnce(async () => {
-          await screen('captured while the upload is out');
-          return new Response(JSON.stringify({ config: closedConfig }));
-        });
-        await screen('Home');
-        await wait(INTERVAL);
-        await settle();
-        expect(await storage.arraySize('session_data')).toBe(2);
-        await wait(INTERVAL);
-
-        expect(uploads()).toHaveLength(1);
+        expect(uploadedMessages()).toEqual(['a log']);
         expect(await storage.arraySize('session_data')).toBe(0);
       });
 
-      test('ignores it when another app was started meanwhile', async () => {
+      test('that closes a type uploads nothing when only its rows were left', async () => {
         await startWith(openConfig);
-        await log('of app1');
-        fetchSpy.mockImplementationOnce(async () => {
-          await Shipbook.start('app2', 'key2');
-          return new Response(JSON.stringify({ config: closedConfig }));
-        });
+        await screen('unsent');
+        await renew(closedConfig);
+        await wait(INTERVAL);
+
+        expect(uploads()).toHaveLength(0);
+        expect(await storage.arraySize('session_data')).toBe(0);
+      });
+
+      test.each<[string, () => Response, string[]]>([
+        ['is taken', () => new Response(''), []],
+        ['fails', () => rejected(500), ['refused']]
+      ])('that brings Off silences the device until its next start, also when the refused upload, sent once more, %s', async (_name, answer, left) => {
+        await startWith(openConfig);
+        await log('refused');
+        fetchSpy
+          .mockImplementationOnce(tokenExpired)
+          .mockImplementationOnce(async () => {
+            await log('during the renewal');
+            return renewed(offConfig);
+          })
+          .mockImplementationOnce(async () => answer());
         await flush();
+        await settle();
+        const silent = ['auth/loginSdk', 'sessions/uploadSavedData', 'auth/refreshSdkToken', 'sessions/uploadSavedData'];
+        expect(requestedPaths()).toEqual(silent);
+
+        await log('after');
         await screen('Home');
+        changeState('background');
+        backgroundCallbacks.forEach(callback => callback());
+        await flush();
+        for (let hours = 0; hours < 3; hours++) await wait(HOUR);
+        expect(requestedPaths()).toEqual(silent);
+        expect(storedMessages().sort()).toEqual(['during the renewal', ...left]);
+        expect(await storage.getObj('config')).toEqual(offConfig);
+
+        fetchSpy.mockClear();
+        restart();
+        await startWith(openConfig);
+        await settle();
+        expect(uploadedMessages().sort()).toEqual(['during the renewal', ...left]);
+      });
+
+      test('that brings Off while a log and an event are being saved leaves no timer that uploads them', async () => {
+        await startWith(openConfig);
+        const slow = () => new Promise<number>(resolve => setImmediate(() => resolve(0)));
+        jest.spyOn(storage, 'arraySize').mockImplementationOnce(slow).mockImplementationOnce(slow);
+        Shipbook.getLogger('test').e('a log');
+        Shipbook.screen('Home');
+        await renew(offConfig);
+        await settle();
+        expect(storedMessages().sort()).toEqual(['Home', 'a log']);
+        await wait(HOUR);
+
+        expect(uploads()).toHaveLength(0);
+      });
+
+      test('answered without a config closes every event; the logs keep the config they had', async () => {
+        await startWith(openConfig);
+        await screen('unsent');
+        await renew();
+        await screen('Home');
+        changeState('active');
+        await log('a log');
         await wait(INTERVAL);
 
-        expect(versions()).toEqual(['v1', 'v1']);
-        expect(uploadedMessages()).toEqual(['of app1', 'Home']);
+        expect(uploadedMessages()).toEqual(['a log']);
+      });
+
+      test('that fails keeps the config', async () => {
+        await startWith(openConfig);
+        fetchSpy.mockImplementationOnce(async () => rejected(500));
+        expect(await sessionManager.refreshToken()).toBe(false);
+        await screen('Home');
+
+        expect(storedMessages()).toEqual(['Home']);
         expect(await storage.getObj('config')).toEqual(openConfig);
       });
-    });
 
-    test('a token refresh keeps the config: past the daily limit its answer is the Off one, and the tab would stay silent', async () => {
-      await startWith(openConfig);
-      fetchSpy.mockImplementationOnce(async () =>
-        new Response(JSON.stringify({ token: 'token2', config: { appenders: [], loggers: [], events: {}, limits, version: 'off' } })));
-      expect(await sessionManager.refreshToken()).toBe(true);
-      await screen('Home');
-      await log('a log');
-      await flush();
+      test('answered after another app was started does not touch its config', async () => {
+        await startWith(openConfig);
+        fetchSpy.mockImplementationOnce(async () => {
+          await Shipbook.start('app2', 'key2');
+          return renewed(offConfig);
+        });
+        await sessionManager.refreshToken();
+        await screen('Home');
 
-      expect(uploadedMessages()).toEqual(['Home', 'a log']);
-      expect(versions()).toEqual(['v1']);
+        expect(storedMessages()).toEqual(['Home']);
+        expect(await storage.getObj('config')).toEqual(openConfig);
+      });
     });
 
     describe('before the config of a session', () => {
@@ -1363,12 +1414,13 @@ describe('SDK control plane', () => {
         expect(uploads()).toHaveLength(1);
       });
 
-      test('a session sends at most its limit of events, also after a new config; logs do not count, and the next session starts over', async () => {
+      test('a session sends at most its limit of events, also after a renewal; logs do not count, and the next session starts over', async () => {
         const capped = { ...openConfig, limits: { eventsPerSession: 3, uploadInterval: 30 } };
-        await startWith(capped, { config: { ...capped, version: 'v2' } });
+        await startWith(capped);
         await log('log 1');
         await screen('1', '2');
         await wait(INTERVAL);
+        await renew({ ...capped, events: { screenEvent: true } });
         await log('log 2');
         await screen('3', '4', '5');
         await wait(INTERVAL);

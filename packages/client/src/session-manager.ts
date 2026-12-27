@@ -14,7 +14,6 @@ import {
   SESSION_LINK_HEADER,
   APP_ID_HEADER,
   SDK_HEADER,
-  CONFIG_VERSION_HEADER,
   PAUSE_HEADER
 } from '@shipbook/core';
 import type {
@@ -28,7 +27,7 @@ import type {
 } from '@shipbook/core';
 import { Login } from './models';
 import type { LoginOptions, LoginResponse, RefreshTokenResponse } from './models';
-import { SBCloudAppender, TOKEN_REQUEST_ENDED, UPLOAD_URL } from './appenders';
+import { SBCloudAppender, TOKEN_REQUEST_ENDED } from './appenders';
 import { CLIENT_VERSION } from './generated';
 
 const defaultConfig: ConfigResponse = {
@@ -144,10 +143,9 @@ class SessionManager {
       getToken: () => this.token,
       refreshToken: () => this.refreshToken(),
       controlPlane: {
-        getHeaders: url => {
+        getHeaders: () => {
           const headers: Record<string, string> = { [SDK_HEADER]: sdkHeader };
           if (this.appId) headers[APP_ID_HEADER] = this.appId;
-          if (url === UPLOAD_URL) headers[CONFIG_VERSION_HEADER] = this.config.version ?? 'none';
           return headers;
         },
         isBlocked: () => this.isBlocked(),
@@ -167,10 +165,6 @@ class SessionManager {
       awaitsToken: () => this.isInLoginRequest || this.isRefreshing,
       isEventClosed: type => this.isEventClosed(type),
       getEventUploadInterval: () => this.config.limits?.uploadInterval,
-      onUploadAnswer: body => {
-        const { config } = JSON.parse(body) as { config?: ConfigResponse };
-        if (config) this.takeConfig(config);
-      },
       sendRequest: (url, body, method, keepalive) =>
         connectionClient.request(url, body, method as HttpMethod, keepalive)
     });
@@ -329,7 +323,7 @@ class SessionManager {
   // Undefined from a Custom app that saved no configuration: logs keep the config they have, and events are closed.
   private takeConfig(config?: ConfigResponse): void {
     this.eventsDecided = true;
-    this.readConfig(config ?? { ...this.config, events: undefined, limits: undefined, version: undefined });
+    this.readConfig(config ?? { ...this.config, events: undefined, limits: undefined });
     if (config) this.storage.setObj('config', config);
   }
 
@@ -428,9 +422,10 @@ class SessionManager {
   }
 
   async refreshToken(): Promise<boolean> {
+    const loginObj = this.loginObj!;
     const refresh = {
       token: this.token,
-      appKey: this.loginObj!.appKey
+      appKey: loginObj.appKey
     };
     this.token = undefined;
     this.isRefreshing = true;
@@ -440,6 +435,8 @@ class SessionManager {
       if (resp.ok) {
         const json = await resp.json() as RefreshTokenResponse;
         this.token = json.token;
+        // After a logout or a start with another app the answer is about a session that is over.
+        if (this.loginObj === loginObj) this.takeConfig(json.config);
         return true;
       } else {
         InnerLog.e('Failed to refresh token: HTTP error', resp.status);

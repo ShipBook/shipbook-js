@@ -7,7 +7,7 @@ export enum HttpMethod {
 
 // Client SDKs only: identifies the caller in headers and lets the server stop the SDK's requests for a while.
 interface ControlPlane {
-  getHeaders: (url: string) => Record<string, string>;
+  getHeaders: () => Record<string, string>;
   isBlocked: () => boolean;
   onResponse: (resp: Response, requestHeaders: Headers) => void;
 }
@@ -38,7 +38,7 @@ class ConnectionClient {
 
     const headers: Headers = new Headers({
       'Content-Type': 'application/json',
-      ...this.controlPlane?.getHeaders(url)
+      ...this.controlPlane?.getHeaders()
     });
     
     const token = this.getToken();
