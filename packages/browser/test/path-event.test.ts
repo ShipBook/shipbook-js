@@ -2,6 +2,7 @@ import type { BaseAppender, BaseLog, ConfigResponse } from '../src';
 
 type Row = BaseLog & { event: string; path: string; from?: string };
 interface Entry { url: string; state: unknown }
+interface PageHistory { pushState(...args: unknown[]): unknown; replaceState(...args: unknown[]): unknown }
 
 /**
  * Stands in for a page's window: fires what the HTML standard says, in its order, as seen in Chromium 149 and Safari 26.6.
@@ -12,14 +13,17 @@ class Page extends EventTarget {
   index = 0;
   navigation?: EventTarget;
   calls: unknown[][] = [];
-  history: { pushState(...args: unknown[]): unknown; replaceState(...args: unknown[]): unknown };
+  native: PageHistory;
+  history: PageHistory;
+  // Every time something put a function on history or took one off.
+  touched: PropertyKey[] = [];
 
   constructor(url: string, hasNavigation: boolean) {
     super();
     this.entries = [{ url, state: null }];
     if (hasNavigation) this.navigation = new EventTarget();
     const page = this;
-    this.history = {
+    this.native = {
       pushState(...args) {
         page.calls.push([this, ...args]);
         if (args[2] === 'https://other.example/') throw new DOMException('another origin', 'SecurityError');
@@ -32,6 +36,21 @@ class Page extends EventTarget {
         return 'replaced';
       }
     };
+    // As in a browser, the page's history has both from its prototype.
+    this.history = new Proxy(Object.create(this.native) as PageHistory, {
+      set(target, key, value) {
+        page.touched.push(key);
+        return Reflect.set(target, key, value);
+      },
+      deleteProperty(target, key) {
+        page.touched.push(key);
+        return Reflect.deleteProperty(target, key);
+      }
+    });
+  }
+
+  get wrapped() {
+    return (['pushState', 'replaceState'] as const).filter(method => this.history[method] !== this.native[method]);
   }
 
   get location() {
@@ -76,6 +95,7 @@ const openConfig: ConfigResponse = {
   loggers: [],
   events: { pathEvent: true }
 };
+const closedConfig: ConfigResponse = { ...openConfig, events: { screenEvent: true } };
 
 const setGlobal = (name: string, value: unknown) =>
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -86,6 +106,9 @@ describe('path events', () => {
   let rows: Row[];
   let page: Page;
   let onRow: () => void;
+  let onConfigRead: () => void;
+  let onLogin: () => void;
+  let onStarted: () => void;
 
   class RowsAppender implements BaseAppender {
     constructor(public name: string) {}
@@ -98,31 +121,47 @@ describe('path events', () => {
     destructor() {}
   }
 
-  const start = async (url: string, { config = openConfig, hasNavigation = true, freeze = false } = {}) => {
+  const answer = (config: ConfigResponse) => new Response(JSON.stringify({ token: 'token', sessionUrl: 'url', config }));
+  const start = async (url: string, { config = openConfig, saved, hasNavigation = true, onPage = () => {} }:
+    { config?: ConfigResponse; saved?: ConfigResponse; hasNavigation?: boolean; onPage?: () => void } = {}) => {
     page = new Page(url, hasNavigation);
-    if (freeze) Object.freeze(page.history);
+    onPage();
     const store = new Map<string, string>();
+    if (saved) store.set('config', JSON.stringify(saved));
     setGlobal('window', page);
     setGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible', title: 'Shop' }));
     setGlobal('navigator', { userAgent: 'Chrome', language: 'en-US' });
     setGlobal('localStorage', {
-      getItem: (key: string) => store.get(key) ?? null,
+      getItem: (key: string) => {
+        if (key === 'config') onConfigRead();
+        return store.get(key) ?? null;
+      },
       setItem: (key: string, value: string) => { store.set(key, value); },
       removeItem: (key: string) => { store.delete(key); }
     });
-    setGlobal('fetch', jest.fn(async () => new Response(JSON.stringify({ token: 'token', sessionUrl: 'url', config }))));
+    setGlobal('fetch', async () => {
+      onLogin();
+      return answer(config);
+    });
     jest.resetModules();
     const { Shipbook } = await import('../src');
     const { eventManager } = await import('../src/adapters');
+    const { sessionManager } = await import('@shipbook/client');
     Shipbook.registerAppender('RowsAppender', RowsAppender);
-    await Shipbook.start('app', 'key');
-    return { Shipbook, eventManager };
+    const started = Shipbook.start('app', 'key');
+    onStarted();
+    await started;
+    const renew = async (renewed: ConfigResponse) => {
+      setGlobal('fetch', async () => answer(renewed));
+      expect(await sessionManager.refreshToken()).toBe(true);
+    };
+    return { Shipbook, eventManager, renew };
   };
   const seen = () => rows.map(({ event, path, from }) => [event, path, ...from === undefined ? [] : [from]]);
 
   beforeEach(() => {
     rows = [];
-    onRow = () => {};
+    onRow = onConfigRead = onLogin = onStarted = () => {};
   });
 
   afterEach(() => {
@@ -205,13 +244,128 @@ describe('path events', () => {
     expect(seen()).toEqual([['load', '/'], ['push', '/orders', '/'], ['pop', '/', '/orders'], ['replace', '/login', '/']]);
   });
 
-  it('a type the config does not open gives no row', async () => {
-    await start('https://shop.example/', { config: { ...openConfig, events: { screenEvent: true } } });
-    expect(page.history.pushState(null, '', '/orders')).toBe('pushed');
-    await page.go(-1);
+  describe('history is wrapped only while the type is open', () => {
+    const both = ['pushState', 'replaceState'];
 
-    expect(rows).toEqual([]);
-    expect(page.calls).toEqual([[page.history, null, '', '/orders']]);
+    it.each<[string, ConfigResponse]>([
+      ['closes the type', closedConfig],
+      ['turns automatic events off', { ...openConfig, eventLoggingDisabled: true }]
+    ])('never when the saved config %s, and the login and a logout leave it so', async (_name, saved) => {
+      const { Shipbook } = await start('https://shop.example/', { saved, config: saved });
+      Shipbook.logout();
+      page.history.pushState(null, '', '/orders');
+      await page.go(-1);
+
+      expect(page.touched).toEqual([]);
+      expect(page.wrapped).toEqual([]);
+      expect(rows).toEqual([]);
+    });
+
+    it.each<[string, ConfigResponse, string[], unknown[][]]>([
+      ['opens the type sends them', openConfig, both, [['load', '/'], ['push', '/orders', '/']]],
+      ['closes it drops them and takes the wrap out', closedConfig, [], []]
+    ])('with no saved config from when that is known, the rows are held, and a login that %s', async (_name, config, wrapped, sent) => {
+      onConfigRead = () => expect(page.touched).toEqual([]);
+      onLogin = jest.fn(() => {
+        expect(page.wrapped).toEqual(both);
+        page.history.pushState(null, '', '/orders');
+        expect(rows).toEqual([]);
+      });
+      await start('https://shop.example/', { config });
+
+      expect(onLogin).toHaveBeenCalledTimes(1);
+      expect(page.wrapped).toEqual(wrapped);
+      expect(seen()).toEqual(sent);
+    });
+
+    it('with a saved config that opens it the first row is written before the login answers', async () => {
+      onConfigRead = () => expect(page.touched).toEqual([]);
+      onLogin = jest.fn(() => {
+        expect(page.wrapped).toEqual(both);
+        expect(seen()).toEqual([['load', '/']]);
+      });
+      await start('https://shop.example/', { saved: openConfig });
+
+      expect(onLogin).toHaveBeenCalledTimes(1);
+      expect(seen()).toEqual([['load', '/']]);
+    });
+
+    it('a path change before the saved config is read is no row, and the first one is where it led', async () => {
+      onStarted = () => {
+        expect(page.touched).toEqual([]);
+        expect(page.history.replaceState(null, '', '/login')).toBe('replaced');
+      };
+      await start('https://shop.example/', { saved: openConfig });
+      page.history.pushState(null, '', '/orders');
+
+      expect(seen()).toEqual([['load', '/login'], ['push', '/orders', '/login']]);
+    });
+
+    it.each([['with the Navigation API', true], ['without it', false]])('a renewal that closes it stops the watch and takes the wrap out, one that opens it wraps once, %s', async (_name, hasNavigation) => {
+      const { renew } = await start('https://shop.example/', { hasNavigation });
+      await renew(closedConfig);
+      expect(page.wrapped).toEqual([]);
+      expect(Object.keys(page.history)).toEqual([]);
+      page.history.pushState(null, '', '/orders');
+      await page.go(-1);
+      await page.go(1);
+      await page.followHash('#/closed');
+      expect(seen()).toEqual([['load', '/']]);
+
+      await renew(openConfig);
+      expect(page.wrapped).toEqual(both);
+      page.calls = [];
+      page.history.pushState(null, '', '/cart');
+      page.history.replaceState(null, '', '/login');
+      expect(page.calls).toHaveLength(2);
+      expect(seen().slice(1)).toEqual([['load', '/orders#/closed'], ['push', '/cart', '/orders#/closed'], ['replace', '/login', '/cart']]);
+    });
+
+    it('a wrapper another library put over ours keeps working, and ours stays under it, once', async () => {
+      const { renew } = await start('https://shop.example/', { hasNavigation: false });
+      const ours = page.history.pushState;
+      const theirs = jest.fn(function (this: unknown, ...args: unknown[]) { return ours.apply(this, args); });
+      page.history.pushState = theirs;
+
+      await renew(closedConfig);
+      expect(page.history.pushState).toBe(theirs);
+      expect(page.history.replaceState).toBe(page.native.replaceState);
+      expect(page.history.pushState(null, '', '/orders')).toBe('pushed');
+      expect(theirs).toHaveBeenCalledTimes(1);
+      expect(page.calls).toEqual([[page.history, null, '', '/orders']]);
+      expect(seen()).toEqual([['load', '/']]);
+
+      await renew(openConfig);
+      expect(page.history.pushState).toBe(theirs);
+      page.history.pushState(null, '', '/cart');
+      page.history.replaceState(null, '', '/login');
+      expect(page.calls).toHaveLength(3);
+      expect(seen().slice(1)).toEqual([['load', '/orders'], ['push', '/cart', '/orders'], ['replace', '/login', '/cart']]);
+
+      // The other library takes its own out again, so ours is on top and can go.
+      page.history.pushState = ours;
+      await renew(closedConfig);
+      expect(page.wrapped).toEqual([]);
+    });
+
+    it('a wrapper that was there before ours is what comes back', async () => {
+      const theirs = jest.fn(function (this: unknown, ...args: unknown[]) { return page.native.pushState.apply(this, args); });
+      const { renew } = await start('https://shop.example/', { onPage: () => { page.history.pushState = theirs; } });
+      expect(page.history.pushState).not.toBe(theirs);
+      await renew(closedConfig);
+
+      expect(page.history.pushState).toBe(theirs);
+      expect(page.history.replaceState).toBe(page.native.replaceState);
+    });
+
+    it('a history that was frozen since keeps ours, and the config is still taken', async () => {
+      const { renew } = await start('https://shop.example/');
+      Object.freeze(page.history);
+      await renew(closedConfig);
+      expect(page.history.pushState(null, '', '/orders')).toBe('pushed');
+
+      expect(seen()).toEqual([['load', '/']]);
+    });
   });
 
   describe("the app's own history calls", () => {
@@ -245,17 +399,17 @@ describe('path events', () => {
 
     it('are wrapped once, also when the SDK starts again', async () => {
       const { Shipbook } = await start('https://shop.example/');
-      const { pushState } = page.history;
       await Shipbook.start('app', 'key');
-      await Shipbook.start('app2', 'key2');
-      expect(page.history.pushState).toBe(pushState);
+      const restarted = Shipbook.start('app2', 'key2');
+      expect(page.wrapped).toEqual([]);
+      await restarted;
       page.history.pushState(null, '', '/orders');
 
       expect(page.calls).toHaveLength(1);
       expect(seen()).toEqual([['load', '/'], ['load', '/'], ['push', '/orders', '/']]);
     });
 
-    it('only pass through after destroy, and a wrapper another library added since stays', async () => {
+    it('are given back at destroy, and only pass through under a wrapper another library added since', async () => {
       const { eventManager } = await start('https://shop.example/');
       const ours = page.history.pushState;
       const theirs = jest.fn(function (this: unknown, ...args: unknown[]) { return ours.apply(this, args); });
@@ -265,12 +419,13 @@ describe('path events', () => {
       await page.go(-1);
 
       expect(page.history.pushState).toBe(theirs);
+      expect(page.history.replaceState).toBe(page.native.replaceState);
       expect(page.calls).toHaveLength(1);
       expect(seen()).toEqual([['load', '/']]);
     });
 
     it('a history that cannot be wrapped does not stop the start, and back and forward are still seen', async () => {
-      await start('https://shop.example/', { hasNavigation: false, freeze: true });
+      await start('https://shop.example/', { hasNavigation: false, onPage: () => Object.freeze(page.history) });
       page.history.pushState(null, '', '/orders');
       await page.go(-1);
       await page.go(1);

@@ -6,6 +6,14 @@ interface PathWatcher {
   path?: string;
 }
 
+type HistoryMethod = 'pushState' | 'replaceState';
+
+interface HistoryWrap {
+  wrapper: History[HistoryMethod];
+  // Undefined when the page had it from the prototype, as it is unless a library has put its own there.
+  own?: History[HistoryMethod];
+}
+
 /**
  * Browser event manager adapter using the Page Visibility, History and Navigation APIs
  */
@@ -16,7 +24,7 @@ class BrowserEventManager implements IEventManager {
   private visibilityHandler?: () => void;
   private beforeUnloadHandler?: () => void;
   private pathWatchers: PathWatcher[] = [];
-  private historyWrapped = false;
+  private historyWraps: { [method in HistoryMethod]?: HistoryWrap } = {};
 
   constructor() {
     this.setupListeners();
@@ -96,34 +104,53 @@ class BrowserEventManager implements IEventManager {
     window.addEventListener('popstate', this.locationHandler);
     window.addEventListener('hashchange', this.locationHandler);
     this.navigation?.addEventListener('currententrychange', this.entryHandler);
-
-    if (this.historyWrapped) return;
-    this.historyWrapped = true;
-    try {
-      this.wrapHistory('pushState', PathChange.Push);
-      this.wrapHistory('replaceState', PathChange.Replace);
-    } catch (e) {
-      InnerLog.e('the page does not let its history be wrapped', e);
-    }
+    this.wrapHistory('pushState', PathChange.Push);
+    this.wrapHistory('replaceState', PathChange.Replace);
   }
 
   private stopListeningToPath(): void {
     window.removeEventListener('popstate', this.locationHandler);
     window.removeEventListener('hashchange', this.locationHandler);
     this.navigation?.removeEventListener('currententrychange', this.entryHandler);
+    this.unwrapHistory('pushState');
+    this.unwrapHistory('replaceState');
   }
 
-  // Stays for the life of the page and only calls through while nobody watches: another library may have wrapped it since.
-  private wrapHistory(method: 'pushState' | 'replaceState', event: PathChange): void {
-    const original = window.history[method];
-    const checkPath = (change: PathChange) => this.checkPath(change);
-    window.history[method] = function (this: History, ...args: Parameters<History['pushState']>) {
-      // The app's popstate listener may redirect before ours runs, and the path it came through counts too.
-      checkPath(PathChange.Pop);
-      const result = original.apply(this, args);
-      checkPath(event);
-      return result;
-    };
+  private wrapHistory(method: HistoryMethod, event: PathChange): void {
+    // Still there from before, under a wrapper of another library.
+    if (this.historyWraps[method]) return;
+
+    try {
+      const { history } = window;
+      const original = history[method];
+      const own = Object.prototype.hasOwnProperty.call(history, method) ? original : undefined;
+      const checkPath = (change: PathChange) => this.checkPath(change);
+      const wrapper = function (this: History, ...args: Parameters<History['pushState']>) {
+        // The app's popstate listener may redirect before ours runs, and the path it came through counts too.
+        checkPath(PathChange.Pop);
+        const result = original.apply(this, args);
+        checkPath(event);
+        return result;
+      };
+      history[method] = wrapper;
+      this.historyWraps[method] = { wrapper, own };
+    } catch (e) {
+      InnerLog.e(`the page does not let its ${method} be wrapped`, e);
+    }
+  }
+
+  private unwrapHistory(method: HistoryMethod): void {
+    const history: Partial<History> = window.history;
+    const wrap = this.historyWraps[method];
+    // Another library's wrapper calls ours, so then ours stays, and only calls through while nobody watches.
+    if (!wrap || history[method] !== wrap.wrapper) return;
+    try {
+      if (wrap.own) history[method] = wrap.own;
+      else delete history[method];
+      this.historyWraps[method] = undefined;
+    } catch (e) {
+      InnerLog.e(`the page does not let its ${method} be restored`, e);
+    }
   }
 
   // Not in TypeScript's DOM types, nor in Safari before 26.2 and Firefox before 147.

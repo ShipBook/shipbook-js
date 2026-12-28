@@ -1468,15 +1468,38 @@ describe('SDK control plane', () => {
         ]);
       });
 
-      test('a redirect in the same breath as start keeps the page it began on', async () => {
+      test.each<[string, ConfigResponse | undefined, number]>([
+        ['with none saved', undefined, 1],
+        ['with one saved that opens the type', pathConfig, 1],
+        ['with one saved that names no events', cloudConfig, 1],
+        ['with one saved that closes it', openConfig, 0],
+        ['with one saved that turns automatic events off', { ...pathConfig, eventLoggingDisabled: true }, 0]
+      ])('nothing watches before the saved config is read, and then what it says: %s', async (_name, saved, watching) => {
+        if (saved) await storage.setObj('config', saved);
         serve(pathConfig);
+        const server = fetchSpy.getMockImplementation()!;
+        fetchSpy.mockImplementationOnce(async (url, init) => {
+          expect(pathCallbacks.size).toBe(watching);
+          return server(url, init);
+        });
+        let read = () => {};
+        const getObj = jest.spyOn(storage, 'getObj');
+        getObj.mockImplementation(async key => {
+          if (key !== 'config') return undefined;
+          await new Promise<void>(resolve => { read = resolve; });
+          return saved as never;
+        });
         const started = Shipbook.start('app1', 'key1');
+        await settle();
+        expect(pathCallbacks.size).toBe(0);
         go('/login', PathChange.Replace);
+        read();
         await started;
+        getObj.mockRestore();
         await settle();
         await wait(INTERVAL);
 
-        expect(uploadedPaths()).toEqual([['token', 'load', '/'], ['token', 'replace', '/login', '/']]);
+        expect(uploadedPaths()).toEqual([['token', 'load', '/login']]);
       });
 
       test('wait for the first config, and the saved one lets them through without a network', async () => {
@@ -1503,6 +1526,9 @@ describe('SDK control plane', () => {
 
         expect(uploadedMessages()).toEqual(['a log']);
         expect(pathCallbacks.size).toBe(0);
+        Shipbook.logout();
+        expect(pathCallbacks.size).toBe(0);
+        await settle();
       });
 
       test.each<[string, ConfigResponse]>([
@@ -1595,11 +1621,13 @@ describe('SDK control plane', () => {
         await settle();
         await flush();
         fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ token: 'other', config: pathConfig })));
-        await Shipbook.start('app2', 'key2');
+        const started = Shipbook.start('app2', 'key2');
+        go('/other');
+        await started;
         await settle();
         await wait(INTERVAL);
 
-        expect(uploadedPaths()).toEqual([['token', 'load', '/'], ['token', 'push', '/shop', '/'], ['other', 'load', '/shop']]);
+        expect(uploadedPaths()).toEqual([['token', 'load', '/'], ['token', 'push', '/shop', '/'], ['other', 'load', '/other']]);
         expect(pathCallbacks.size).toBe(1);
       });
     });

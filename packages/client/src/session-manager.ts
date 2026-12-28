@@ -188,8 +188,8 @@ class SessionManager {
     this.eventsDecided = false;
     this.waitingEvents = [];
     this.loginObj = new Login(appId, appKey, this.platform, this.storage, this.sdkVersion, options);
-    // Before the first await, since the app may already redirect while the storage is read.
-    this.restartPathChange();
+    // The saved config, read below, decides whether to watch: until then the page's history is not touched.
+    this.removePathChange();
 
     let pause: Pause | undefined;
     try {
@@ -415,12 +415,6 @@ class SessionManager {
     this.pathUnsubscribe = undefined;
   }
 
-  // A session's first path row is where the browser is when it starts.
-  private restartPathChange(): void {
-    this.removePathChange();
-    if (!this.isEventClosed(LogType.PathEvent)) this.enablePathChange();
-  }
-
   logout(): void {
     this.token = undefined;
     this.user = undefined;
@@ -430,7 +424,10 @@ class SessionManager {
     // While a login is out, or its config still awaited, the session it brings has its first path row already.
     const hasPath = this.isInLoginRequest || !this.eventsDecided;
     this.innerLogin();
-    if (!hasPath) this.restartPathChange();
+    if (hasPath || this.isEventClosed(LogType.PathEvent)) return;
+    // A session's first path row is where the browser is when it starts.
+    this.removePathChange();
+    this.enablePathChange();
   }
 
   registerUser(
