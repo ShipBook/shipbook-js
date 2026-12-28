@@ -19,6 +19,8 @@ export {
   BaseEvent,
   AppEvent,
   ScreenEvent,
+  PathEvent,
+  PathChange,
   RequestEvent,
   RequestEventPhase,
   RequestKind,
