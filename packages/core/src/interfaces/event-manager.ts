@@ -1,3 +1,5 @@
+import type { PathChange } from '../models/path-event';
+
 /**
  * Event manager interface for app lifecycle events.
  * 
@@ -27,6 +29,13 @@ export interface IEventManager {
    * @returns Unsubscribe function
    */
   onStateChange?(callback: (state: AppState) => void): () => void;
+
+  /**
+   * Subscribe to changes of the page's path (browser only)
+   * @param callback Function to call at once with the current path (`load`), then at every change with the path before it
+   * @returns Unsubscribe function
+   */
+  onPathChange?(callback: (event: PathChange, path: string, from?: string) => void): () => void;
 
   /**
    * Get current app state

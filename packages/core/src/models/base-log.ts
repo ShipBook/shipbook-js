@@ -3,6 +3,7 @@ export enum LogType {
   Exception = 'exception',
   AppEvent = 'appEvent',
   ScreenEvent = 'screenEvent',
+  PathEvent = 'pathEvent',
   RequestEvent = 'requestEvent'
 }
 

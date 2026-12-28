@@ -9,6 +9,7 @@ import {
   appenderFactory,
   Exception,
   AppEvent,
+  PathEvent,
   LogType,
   CORE_VERSION,
   SESSION_LINK_HEADER,
@@ -182,9 +183,13 @@ class SessionManager {
 
     this.appId = appId;
     this.appKey = appKey;
+    // The login below runs it; left due, the first path row would start one of its own.
+    this.loginDue = false;
     this.eventsDecided = false;
     this.waitingEvents = [];
     this.loginObj = new Login(appId, appKey, this.platform, this.storage, this.sdkVersion, options);
+    // The saved config, read below, decides whether to watch: until then the page's history is not touched.
+    this.removePathChange();
 
     let pause: Pause | undefined;
     try {
@@ -337,6 +342,14 @@ class SessionManager {
     }
     logManager.config(config);
 
+    // A path row left waiting would be there twice once a later config opens the type and writes the first one again.
+    this.waitingEvents = this.waitingEvents.filter(event => !this.isEventClosed(event.type));
+    if (this.isEventClosed(LogType.PathEvent)) {
+      this.removePathChange();
+    } else {
+      this.enablePathChange();
+    }
+
     if (!this.eventsDecided) return;
     const events = this.waitingEvents;
     this.waitingEvents = [];
@@ -345,8 +358,8 @@ class SessionManager {
 
   private isEventClosed(type: string): boolean {
     const { events, eventLoggingDisabled } = this.config;
-    // App events are the only ones the SDK captures by itself.
-    if (type === LogType.AppEvent && eventLoggingDisabled) return true;
+    // The ones the SDK captures by itself.
+    if ((type === LogType.AppEvent || type === LogType.PathEvent) && eventLoggingDisabled) return true;
     if (!this.eventsDecided) return false;
     return events?.[type] !== true;
   }
@@ -387,13 +400,34 @@ class SessionManager {
     }
   }
 
+  private pathUnsubscribe?: () => void;
+
+  private enablePathChange(): void {
+    if (this.pathUnsubscribe) return;
+
+    this.pathUnsubscribe = this.eventManager.onPathChange?.((event, path, from) => {
+      this.captureEvent(new PathEvent(event, path, from));
+    });
+  }
+
+  private removePathChange(): void {
+    this.pathUnsubscribe?.();
+    this.pathUnsubscribe = undefined;
+  }
+
   logout(): void {
     this.token = undefined;
     this.user = undefined;
     if (this.appId && this.appKey) {
       this.loginObj = new Login(this.appId, this.appKey, this.platform, this.storage, this.sdkVersion);
     }
+    // While a login is out, or its config still awaited, the session it brings has its first path row already.
+    const hasPath = this.isInLoginRequest || !this.eventsDecided;
     this.innerLogin();
+    if (hasPath || this.isEventClosed(LogType.PathEvent)) return;
+    // A session's first path row is where the browser is when it starts.
+    this.removePathChange();
+    this.enablePathChange();
   }
 
   registerUser(

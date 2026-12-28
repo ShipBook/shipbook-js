@@ -8,7 +8,8 @@ import {
   APP_ID_HEADER,
   SDK_HEADER,
   PAUSE_HEADER,
-  SESSION_LINK_HEADER
+  SESSION_LINK_HEADER,
+  PathChange
 } from '@shipbook/core';
 import type { AppState, BaseAppender, BaseLog, IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse, Message } from '@shipbook/core';
 import sessionManager from '../src/session-manager';
@@ -43,6 +44,8 @@ class MemoryStorage implements IStorage {
 const platform: IPlatform = { os: 'test', osVersion: '1', platformName: 'browser', language: 'en-US' };
 const backgroundCallbacks = new Set<() => void>();
 const stateCallbacks = new Set<(state: AppState) => void>();
+const pathCallbacks = new Set<(event: PathChange, path: string, from?: string) => void>();
+let currentPath = '/';
 const eventManager: IEventManager = {
   onBackground: callback => {
     backgroundCallbacks.add(callback);
@@ -52,6 +55,11 @@ const eventManager: IEventManager = {
   onStateChange: callback => {
     stateCallbacks.add(callback);
     return () => { stateCallbacks.delete(callback); };
+  },
+  onPathChange: callback => {
+    pathCallbacks.add(callback);
+    callback(PathChange.Load, currentPath);
+    return () => { pathCallbacks.delete(callback); };
   },
   destroy() {}
 };
@@ -132,8 +140,8 @@ describe('SDK control plane', () => {
   const headersOf = (call: number) => fetchSpy.mock.calls[call][1]!.headers as Headers;
   const isUpload = (url: unknown) => String(url).endsWith('sessions/uploadSavedData');
   const sessionsOf = (init?: RequestInit) =>
-    (JSON.parse(init!.body as string) as { token?: string; login?: object; user?: object; logs: { message?: string; name?: string; state?: string }[] }[])
-      .map(session => ({ ...session, logs: session.logs.map(log => log.message ?? log.name ?? log.state) }));
+    (JSON.parse(init!.body as string) as { token?: string; login?: object; user?: object; logs: { message?: string; name?: string; state?: string; path?: string }[] }[])
+      .map(session => ({ ...session, logs: session.logs.map(log => log.message ?? log.name ?? log.state ?? log.path) }));
   const uploads = () => fetchSpy.mock.calls.filter(([url]) => isUpload(url)).map(([, init]) => init!);
   const uploadedSessions = () => uploads().flatMap(sessionsOf);
   const uploadedMessages = () => uploadedSessions().flatMap(session => session.logs);
@@ -1425,6 +1433,202 @@ describe('SDK control plane', () => {
         await wait(INTERVAL);
 
         expect(uploadedMessages()).toEqual([]);
+      });
+    });
+
+    describe('path events', () => {
+      const pathConfig: ConfigResponse = { ...cloudConfig, events: { screenEvent: true, pathEvent: true } };
+      const go = (path: string, event = PathChange.Push) => {
+        const from = currentPath;
+        currentPath = path;
+        pathCallbacks.forEach(callback => callback(event, path, from));
+      };
+      const uploadedPaths = () => uploads()
+        .flatMap(init => JSON.parse(init.body as string) as { token?: string; logs: { type: string; event: string; path: string; from?: string }[] }[])
+        .flatMap(({ token, logs }) => logs.filter(({ type }) => type === 'pathEvent')
+          .map(({ event, path, from }) => [token, event, path, ...from === undefined ? [] : [from]]));
+
+      beforeEach(async () => {
+        currentPath = '/';
+        await storage.removeItem('config');
+      });
+
+      test('the first page is a row with no path before it, and each change is one with it', async () => {
+        await startWith(pathConfig);
+        go('/orders');
+        go('/login', PathChange.Replace);
+        await settle();
+        await wait(INTERVAL);
+
+        const sessions = uploads().flatMap(init => JSON.parse(init.body as string) as { logs: Record<string, unknown>[] }[]);
+        expect(sessions.flatMap(({ logs }) => logs)).toEqual([
+          { type: 'pathEvent', event: 'load', path: '/', time: expect.any(String), orderId: expect.any(Number) },
+          { type: 'pathEvent', event: 'push', path: '/orders', from: '/', time: expect.any(String), orderId: expect.any(Number) },
+          { type: 'pathEvent', event: 'replace', path: '/login', from: '/orders', time: expect.any(String), orderId: expect.any(Number) }
+        ]);
+      });
+
+      test.each<[string, ConfigResponse | undefined, number]>([
+        ['with none saved', undefined, 1],
+        ['with one saved that opens the type', pathConfig, 1],
+        ['with one saved that names no events', cloudConfig, 1],
+        ['with one saved that closes it', openConfig, 0],
+        ['with one saved that turns automatic events off', { ...pathConfig, eventLoggingDisabled: true }, 0]
+      ])('nothing watches before the saved config is read, and then what it says: %s', async (_name, saved, watching) => {
+        if (saved) await storage.setObj('config', saved);
+        serve(pathConfig);
+        const server = fetchSpy.getMockImplementation()!;
+        fetchSpy.mockImplementationOnce(async (url, init) => {
+          expect(pathCallbacks.size).toBe(watching);
+          return server(url, init);
+        });
+        let read = () => {};
+        const getObj = jest.spyOn(storage, 'getObj');
+        getObj.mockImplementation(async key => {
+          if (key !== 'config') return undefined;
+          await new Promise<void>(resolve => { read = resolve; });
+          return saved as never;
+        });
+        const started = Shipbook.start('app1', 'key1');
+        await settle();
+        expect(pathCallbacks.size).toBe(0);
+        go('/login', PathChange.Replace);
+        read();
+        await started;
+        getObj.mockRestore();
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedPaths()).toEqual([['token', 'load', '/login']]);
+      });
+
+      test('wait for the first config, and the saved one lets them through without a network', async () => {
+        await startWith(pathConfig);
+        await flush();
+        restart();
+        fetchSpy.mockClear().mockImplementation(async () => { throw new TypeError('Failed to fetch'); });
+        await Shipbook.start('app1', 'key1');
+        await settle();
+
+        expect(storedTypes()).toEqual(['login', 'pathEvent']);
+      });
+
+      test.each<[string, ConfigResponse | undefined]>([
+        ['closes the type', { ...pathConfig, events: { screenEvent: true, pathEvent: false } }],
+        ['does not name it', openConfig],
+        ['turns automatic events off', { ...pathConfig, eventLoggingDisabled: true }],
+        ['is missing', undefined]
+      ])('none is captured when the config %s', async (_name, config) => {
+        await startWith(config);
+        go('/orders');
+        await log('a log');
+        await wait(INTERVAL);
+
+        expect(uploadedMessages()).toEqual(['a log']);
+        expect(pathCallbacks.size).toBe(0);
+        Shipbook.logout();
+        expect(pathCallbacks.size).toBe(0);
+        await settle();
+      });
+
+      test.each<[string, ConfigResponse]>([
+        ['closed', openConfig],
+        ['with automatic events off, from before events existed', { ...cloudConfig, eventLoggingDisabled: true }]
+      ])('a login that opens the type a saved config had %s begins with the first page, once', async (_name, saved) => {
+        await storage.setObj('config', saved);
+        await startWith(pathConfig);
+        go('/orders');
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedPaths()).toEqual([['token', 'load', '/'], ['token', 'push', '/orders', '/']]);
+      });
+
+      test('a renewal that opens the type starts it on the page the browser is on, and one that closes it stops it', async () => {
+        await startWith(openConfig);
+        go('/closed');
+        await renew(pathConfig);
+        go('/open');
+        await settle();
+        await wait(INTERVAL);
+        const open = [['token2', 'load', '/closed'], ['token2', 'push', '/open', '/closed']];
+        expect(uploadedPaths()).toEqual(open);
+
+        await renew(openConfig);
+        go('/closed-again');
+        await settle();
+        await wait(INTERVAL);
+        expect(uploadedPaths()).toEqual(open);
+      });
+
+      test('a renewal that adds the appender with the type sends the first row to it', async () => {
+        await startWith(offConfig);
+        await renew(pathConfig);
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedPaths()).toEqual([['token2', 'load', '/']]);
+      });
+
+      test('the session a logout starts has its first page too', async () => {
+        await startWith(pathConfig);
+        go('/account');
+        await settle();
+        await flush();
+        fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ token: 'after', config: pathConfig })));
+        Shipbook.logout();
+        await settle();
+        go('/login');
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedPaths()).toEqual([
+          ['token', 'load', '/'], ['token', 'push', '/account', '/'],
+          ['after', 'load', '/account'], ['after', 'push', '/login', '/account']
+        ]);
+      });
+
+      test.each([['with no config saved', false], ['with one saved', true]])('a logout while the login is out does not repeat the first page, %s', async (_name, saved) => {
+        if (saved) await storage.setObj('config', pathConfig);
+        serve(pathConfig);
+        const server = fetchSpy.getMockImplementation()!;
+        fetchSpy.mockImplementationOnce(async (url, init) => {
+          Shipbook.logout();
+          return server(url, init);
+        });
+        const started = Shipbook.start('app1', 'key1');
+        Shipbook.logout();
+        await started;
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedPaths()).toEqual([['token', 'load', '/']]);
+      });
+
+      test('the first page of an app started after a back-off starts no login of its own', async () => {
+        fetchSpy.mockImplementation(async () => rejected(429, { 'Retry-After': '60' }));
+        await Shipbook.start('app1', 'key1');
+        await wait(60 * 1000);
+        serve(pathConfig);
+
+        expect(await Shipbook.start('app2', 'key2')).toBe(SESSION_URL);
+        expect(requestedPaths().filter(path => path === 'auth/loginSdk')).toHaveLength(2);
+      });
+
+      test('a start with another app begins again with the page it is on', async () => {
+        await startWith(pathConfig);
+        go('/shop');
+        await settle();
+        await flush();
+        fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ token: 'other', config: pathConfig })));
+        const started = Shipbook.start('app2', 'key2');
+        go('/other');
+        await started;
+        await settle();
+        await wait(INTERVAL);
+
+        expect(uploadedPaths()).toEqual([['token', 'load', '/'], ['token', 'push', '/shop', '/'], ['other', 'load', '/other']]);
+        expect(pathCallbacks.size).toBe(1);
       });
     });
 
