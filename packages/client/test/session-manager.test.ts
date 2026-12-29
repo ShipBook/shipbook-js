@@ -31,7 +31,7 @@ class MemoryStorage implements IStorage {
     return value ? JSON.parse(value) as T : undefined;
   }
   async setObj(key: string, value: object) { this.items.set(key, JSON.stringify(value)); }
-  async pushArrayObj(key: string, value: object | object[]) {
+  async pushArrayObj(key: string, value: object | object[], _leaving?: boolean) {
     this.arrays.set(key, [...this.arrays.get(key) ?? [], ...JSON.parse(JSON.stringify([value].flat())) as object[]]);
   }
   async popAllArrayObj(key: string) {
@@ -863,9 +863,11 @@ describe('SDK control plane', () => {
         const log = Shipbook.getLogger('test');
         range(0, 30).forEach(number => log.e(large(number)));
         await settle();
+        const push = jest.spyOn(storage, 'pushArrayObj');
 
         await hide();
 
+        expect(push.mock.calls.map(([, , leaving]) => leaving)).toEqual([true]);
         expect(uploads()).toHaveLength(1);
         const [hidden] = uploads();
         const sent = numbers(uploadedMessages());
@@ -881,6 +883,109 @@ describe('SDK control plane', () => {
         expect(uploads()).toHaveLength(2);
         expect(numbers(uploadedMessages().slice(sent.length))).toEqual(range(0, 30 - sent.length));
         expect(await storage.arraySize('session_data')).toBe(0);
+      });
+
+      describe('when no storage answers the page any more', () => {
+        const leave = () => backgroundCallbacks.forEach(callback => callback());
+        // Only what is asked for before the event ends counts: from here on the page is as good as gone.
+        const microtasks = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+        const stopStorage = () => {
+          jest.spyOn(storage, 'arraySize').mockImplementation(() => new Promise(() => {}));
+          jest.spyOn(storage, 'popAllArrayObj').mockImplementation(() => new Promise(() => {}));
+        };
+        const nextPage = async () => {
+          jest.mocked(storage.arraySize).mockRestore();
+          jest.mocked(storage.popAllArrayObj).mockRestore();
+          // The next page starts at another time, which is what tells its login from this one.
+          while (new Date().getTime() === started) await settle();
+          logManager.config({ appenders: [], loggers: [] });
+          Shipbook.init({ storage, platform, eventManager, exceptionHandler, platformVersion: '1.2.3' });
+          sessionManager.token = undefined;
+          fetchSpy.mockClear();
+          fetchSpy.mockImplementation(async () => loginOk());
+          now += 10 * 60 * 1000;
+          await Shipbook.start('app1', 'key1');
+          await settle();
+        };
+        let started: number;
+
+        beforeEach(() => { started = new Date().getTime(); });
+
+        test('what was just written goes with its own upload, under its token', async () => {
+          await Shipbook.start('app1', 'key1');
+          stopStorage();
+          Shipbook.getLogger('test').e('just before');
+          await microtasks();
+          leave();
+          await microtasks();
+
+          expect(uploads().map(init => init.keepalive)).toEqual([true]);
+          expect(uploadedSessions()).toEqual([{ token: 'token', logs: ['just before'] }]);
+          await nextPage();
+          expect(uploads()).toHaveLength(0);
+        });
+
+        test('what is too large for it is written at once, and the next page sends it', async () => {
+          await Shipbook.start('app1', 'key1');
+          stopStorage();
+          const push = jest.spyOn(storage, 'pushArrayObj');
+          range(0, 30).forEach(number => Shipbook.getLogger('test').e(large(number)));
+          await microtasks();
+          leave();
+          await microtasks();
+
+          expect(uploads()).toHaveLength(0);
+          expect(push.mock.calls.map(([, , leaving]) => leaving)).toEqual([true]);
+          await nextPage();
+          expect(uploadedSessions().map(({ token }) => token)).toEqual(['token']);
+          expect(numbers(uploadedMessages())).toEqual(range(0, 30));
+        });
+
+        test.each([500, 503])('after an upload answered %i it is written at once, and the next page sends it with the rows of that upload', async status => {
+          await Shipbook.start('app1', 'key1');
+          answerUploads(() => rejected(status));
+          Shipbook.getLogger('test').e('refused');
+          await settle();
+          await flush();
+          stopStorage();
+          const push = jest.spyOn(storage, 'pushArrayObj');
+          Shipbook.getLogger('test').e('just before');
+          await microtasks();
+          leave();
+          await microtasks();
+
+          expect(uploads()).toHaveLength(1);
+          expect(push.mock.calls.map(([, , leaving]) => leaving)).toEqual([true]);
+          await nextPage();
+          expect(uploadedSessions().every(({ token }) => token === 'token')).toBe(true);
+          expect(uploadedMessages()).toEqual(['refused', 'just before']);
+        });
+
+        test('what was written while the login is out, also at two times, is one session for the next page', async () => {
+          let endLogin!: (error: Error) => void;
+          fetchSpy.mockImplementation(() => new Promise((_resolve, reject) => { endLogin = reject; }));
+          Shipbook.start('app1', 'key1');
+          await settle();
+          const log = Shipbook.getLogger('test');
+          log.e('first');
+          await settle();
+          leave();
+          log.e('second');
+          await settle();
+          stopStorage();
+          log.e('third');
+          await microtasks();
+          leave();
+          await microtasks();
+
+          expect(uploads()).toHaveLength(0);
+          endLogin(new TypeError('Failed to fetch'));
+          await settle();
+          await nextPage();
+          expect(uploadedSessions()).toEqual([
+            { login: expect.objectContaining({ appId: 'app1', appKey: 'key1' }), logs: ['first', 'second', 'third'] }
+          ]);
+        });
       });
 
       test('never splits the rows of a login: two uploads would make two sessions of them', async () => {
@@ -1758,9 +1863,13 @@ describe('SDK control plane', () => {
         changeState('background');
         backgroundCallbacks.forEach(callback => callback());
         await settle();
+        await wait(INTERVAL);
 
-        expect(uploads().map(init => init.keepalive)).toEqual([true]);
-        expect(uploadedMessages()).toEqual(['Home', 'background']);
+        expect(uploads().map(init => init.keepalive)).toEqual([true, true]);
+        expect(uploadedSessions().map(({ token, logs }) => ({ token, logs }))).toEqual([
+          { token: 'token', logs: ['background'] }, { token: 'token', logs: ['Home'] }
+        ]);
+        expect(await storage.arraySize('session_data')).toBe(0);
       });
 
       test('an upload of events that failed is tried again once, and new events do not cut its wait short', async () => {
@@ -2035,6 +2144,28 @@ describe('SDK control plane', () => {
         expect(sessionManager.token).toBe('token2');
         expect(rowsOf('token1').filter(({ message }) => message === 'refused at first')).toHaveLength(2);
         expect(await startPage()).toBe('url2');
+      });
+
+      test('that is being renewed as the page leaves still says whose rows its last ones are', async () => {
+        await startPage();
+        await flush();
+        let endRenewal!: (error: Error) => void;
+        fetchSpy.mockImplementation(async url => isUpload(url) ? expired() : new Promise<Response>((_resolve, reject) => { endRenewal = reject; }));
+        await write('refused');
+        Shipbook.getLogger('test').e('last');
+        await settle();
+        backgroundCallbacks.forEach(callback => callback());
+        await settle();
+        endRenewal(new TypeError('Failed to fetch'));
+        await settle();
+
+        fetchSpy.mockClear();
+        fetchSpy.mockImplementation(server);
+        expect(await startPage()).toBe('url1');
+        await flush();
+        expect(logins).toBe(1);
+        expect(sent().some(({ login }) => login)).toBe(false);
+        expect(rowsOf('token1').map(({ message }) => message)).toContain('last');
       });
 
       test('starts no second login when it is of the login this page made', async () => {

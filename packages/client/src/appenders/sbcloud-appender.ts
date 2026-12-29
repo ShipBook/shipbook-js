@@ -55,6 +55,7 @@ export interface SBCloudAppenderDeps {
   storage: IStorage;
   eventManager: IEventManager;
   getToken: () => string | undefined;
+  getTabToken: () => string | undefined;
   getLoginObj: () => Login | undefined;
   getUser: () => User | undefined;
   isPaused: () => boolean;
@@ -78,9 +79,10 @@ export default class SBCloudAppender implements BaseAppender {
   private flushQueue: BaseLog[] = [];
   // Saved before its token arrives, a row would be uploaded with the login and become a session of its own.
   private waitingForToken: StorageData[] = [];
+  // Rows whose save waits for the storage to answer.
+  private saving = new Set<StorageData>();
   private timer?: ReturnType<typeof setTimeout>;
   private eventTimer?: ReturnType<typeof setTimeout>;
-  private savingEvent?: Promise<void>;
   private hasLog = false;
   private failures = 0;
   private keepaliveBytesOut = 0;
@@ -102,13 +104,10 @@ export default class SBCloudAppender implements BaseAppender {
     this.update(config);
 
     // Subscribe to background events for flushing
-    this.unsubscribeBackground = this.deps.eventManager.onBackground(async () => {
+    this.unsubscribeBackground = this.deps.eventManager.onBackground(() => {
       InnerLog.d('Entered background');
-      // The event that says the app went to the background is captured just before this and goes with the upload.
-      await this.savingEvent?.catch(() => undefined);
-      // The page may be gone before the token comes, so what waits for it is saved as it is.
-      await this.saveWaitingForToken();
-      await this.send(true);
+      this.sendUnsaved();
+      this.send(true);
     });
 
     SBCloudAppender.started = true;
@@ -216,14 +215,27 @@ export default class SBCloudAppender implements BaseAppender {
   private async pushEvent(event: BaseEvent): Promise<void> {
     if (!this.deps.countEvent(this.maxSessionEvents)) return;
     // Not through the flush queue, which waits for a log of the flush severity.
-    this.savingEvent = this.saveToStorage([event]);
-    await this.savingEvent;
+    await this.saveToStorage([event]);
     this.createEventTimer();
   }
 
   flush(): void {
     InnerLog.d('flushed logs');
     this.send();
+  }
+
+  // No storage answers a page that is leaving, so what is not saved yet, the event that it leaves too, goes from memory.
+  private async sendUnsaved(): Promise<void> {
+    const rows = [...this.waitingForToken, ...this.saving];
+    if (!rows.length) return;
+    this.waitingForToken = [];
+    this.saving.clear();
+
+    const token = this.deps.getToken();
+    // While a token is renewed the tab keeps the old one, which still says whose rows they are.
+    const batch = [...this.marker(token ?? this.deps.getTabToken()), ...rows];
+    if (token && !this.deps.isBlocked()) await this.upload(batch, token, true);
+    else await this.putBack(batch, true);
   }
 
   private async send(leaving = false): Promise<void> {
@@ -251,7 +263,7 @@ export default class SBCloudAppender implements BaseAppender {
       // Before the read, so what is saved during it starts a batch of its own and keeps its session.
       this.hasLog = false;
       const saved = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
-      let rows = saved
+      let rows = this.joinLogins(saved)
         .filter(row => !this.isEvent(row) || !this.deps.isEventClosed(row.type))
         // A login makes a session each time it is uploaded, and this one has its session by now: the token's.
         .map(row => row.type === DataType.Login && new Date((row.data as Login).time).getTime() === loginTime
@@ -260,7 +272,6 @@ export default class SBCloudAppender implements BaseAppender {
 
       if (leaving) {
         // Its upload has to fit a keepalive request: the newest rows go, the older ones wait in storage.
-        const isMarker = (row: StorageData) => row.type === DataType.Token || row.type === DataType.Login;
         let cut = rows.length;
         let estimate = this.keepaliveBytesOut + this.byteLength(token);
         while (cut > 0) {
@@ -270,18 +281,26 @@ export default class SBCloudAppender implements BaseAppender {
           if (estimate > KEEPALIVE_MAX_BYTES) break;
           cut--;
         }
-        const marker = rows.slice(0, cut).reverse().find(isMarker);
+        const marker = rows.slice(0, cut).reverse().find(this.isMarker);
         // An upload of a login makes a session, so its rows are never split.
         if (marker?.type === DataType.Login) {
-          while (cut < rows.length && !isMarker(rows[cut])) cut++;
+          while (cut < rows.length && !this.isMarker(rows[cut])) cut++;
         }
         if (cut > 0) {
-          await this.putBack(rows.slice(0, cut));
+          await this.putBack(rows.slice(0, cut), true);
           const newest = rows.slice(cut);
-          rows = marker?.type === DataType.Token && newest.length && !isMarker(newest[0]) ? [marker, ...newest] : newest;
+          rows = marker?.type === DataType.Token && newest.length && !this.isMarker(newest[0]) ? [marker, ...newest] : newest;
         }
       }
 
+      await this.upload(rows, token, leaving);
+    } catch (error) {
+      InnerLog.e('Failed to send session data', error);
+    }
+  }
+
+  private async upload(rows: StorageData[], token: string, leaving: boolean): Promise<void> {
+    try {
       const sessionsData = await this.loadSessionData(rows);
       if (sessionsData.length === 0) return;
 
@@ -290,7 +309,7 @@ export default class SBCloudAppender implements BaseAppender {
       // Not after a failure, in case it was the browser that refused the request.
       const keepalive = !this.failures && this.keepaliveBytesOut + bytes <= KEEPALIVE_MAX_BYTES;
       if (leaving && !keepalive) {
-        await this.putBack(rows);
+        await this.putBack(rows, true);
         return;
       }
 
@@ -322,9 +341,9 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   // Rows go back behind what was saved since, so the next row saved starts a batch of its own.
-  private async putBack(rows: StorageData[]): Promise<void> {
+  private async putBack(rows: StorageData[], leaving = false): Promise<void> {
     this.hasLog = false;
-    await this.deps.storage.pushArrayObj(SESSION_DATA, rows);
+    await this.deps.storage.pushArrayObj(SESSION_DATA, rows, leaving);
     this.createTimer();
   }
 
@@ -381,6 +400,28 @@ export default class SBCloudAppender implements BaseAppender {
     return sessionsData.filter(({ logs, user }) => logs.length || user);
   }
 
+  private isMarker({ type }: StorageData): boolean {
+    return type === DataType.Token || type === DataType.Login;
+  }
+
+  // An upload of a login makes a session, so what was saved with one login at different times goes under it once.
+  private joinLogins(rows: StorageData[]): StorageData[] {
+    const loginTime = ({ type, data }: StorageData) => type === DataType.Login ? new Date((data as Login).time).getTime() : undefined;
+    let group: StorageData[] = [];
+    const groups = [group];
+    for (const row of rows) {
+      const time = loginTime(row);
+      const sameLogin = time && groups.find(([first]) => first && loginTime(first) === time);
+      if (sameLogin) {
+        group = sameLogin;
+        continue;
+      }
+      if (this.isMarker(row)) groups.push(group = []);
+      group.push(row);
+    }
+    return groups.flat();
+  }
+
   private isEvent({ type }: StorageData): boolean {
     return ![DataType.Token, DataType.Login, DataType.User, LogType.Message, LogType.Exception].some(other => other === type);
   }
@@ -403,7 +444,12 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async store(rows: StorageData[], evenWithoutToken = false): Promise<void> {
+    rows.forEach(row => this.saving.add(row));
     const size = await this.deps.storage.arraySize(SESSION_DATA);
+    // Without those a page that went to the background took along meanwhile.
+    rows = rows.filter(row => this.saving.delete(row));
+    if (!rows.length) return;
+
     if (size > this.maxLogSize) {
       // Only a log may empty a full storage: events must not cost the logs in it.
       if (rows.every(row => this.isEvent(row))) return;
@@ -425,24 +471,18 @@ export default class SBCloudAppender implements BaseAppender {
 
     if (!this.hasLog) {
       this.hasLog = true;
-      const token = this.deps.getToken();
-      const loginObj = this.deps.getLoginObj();
-
-      if (token) {
-        storageData.push({
-          type: DataType.Token,
-          data: { token }
-        });
-      } else if (loginObj) {
-        storageData.push({
-          type: DataType.Login,
-          data: loginObj
-        });
-      }
+      storageData.push(...this.marker(this.deps.getToken()));
     }
 
     this.deps.onStore();
     await this.deps.storage.pushArrayObj(SESSION_DATA, [...storageData, ...rows]);
+  }
+
+  // The row before a batch that says whose session it is.
+  private marker(token?: string): StorageData[] {
+    if (token) return [{ type: DataType.Token, data: { token } }];
+    const loginObj = this.deps.getLoginObj();
+    return loginObj ? [{ type: DataType.Login, data: loginObj }] : [];
   }
 
   private createTimer(): void {

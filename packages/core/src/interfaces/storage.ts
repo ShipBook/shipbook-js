@@ -34,8 +34,9 @@ export interface IStorage {
 
   /**
    * Push one or more objects to an array stored at key
+   * @param leaving The page may be gone before an asynchronous write ends, so where there can be one it is written before this returns
    */
-  pushArrayObj(key: string, value: object | object[]): Promise<void>;
+  pushArrayObj(key: string, value: object | object[], leaving?: boolean): Promise<void>;
 
   /**
    * Pop and return all objects from an array stored at key

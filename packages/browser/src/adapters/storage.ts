@@ -1,5 +1,15 @@
 import { type IStorage, InnerLog } from '@shipbook/core';
 
+const ASIDE_KEY = 'shipbook.aside.';
+
+interface Item {
+  id?: number;
+  arrayKey: string;
+  // Tells whether an item that was put aside is in the database too.
+  uid?: string;
+  data: object;
+}
+
 /**
  * Browser storage adapter using IndexedDB for efficient large-scale storage
  * Gracefully handles all errors to never crash the host application
@@ -10,9 +20,66 @@ class BrowserStorage implements IStorage {
   private db: IDBDatabase | null = null;
   private initPromise: Promise<void> | null = null;
   private initFailed = false;
+  private left = false;
+  private readonly pageId = Math.random().toString(36).slice(2);
+  private count = 0;
+  // The items each transaction saves or deletes, until it is done.
+  private unfinished = new Map<IDBTransaction, Item[]>();
 
   // Store name - only need one for arrays
   private readonly ARRAY_STORE = 'arrays';
+
+  constructor() {
+    // A server imports the SDK too, to render the page.
+    if (typeof document === 'undefined') return;
+    window.addEventListener('pagehide', () => {
+      this.left = true;
+      // A page that ends never learns which of them went through; the next page finds out.
+      this.unfinished.forEach(items => this.putAside(items));
+      this.unfinished.clear();
+    });
+    window.addEventListener('pageshow', () => { this.left = false; });
+  }
+
+  // In localStorage, which is written at once: an IndexedDB transaction does not outlive its page.
+  private putAside(items: Item[]): boolean {
+    try {
+      // A name for each time, since another tab may write at the same moment.
+      const name = `${ASIDE_KEY}${Date.now()}.${String(this.count++).padStart(9, '0')}.${this.pageId}`;
+      localStorage.setItem(name, JSON.stringify(items));
+      return true;
+    } catch (error) {
+      InnerLog.e('putAside error', error);
+      return false;
+    }
+  }
+
+  private asideNames(): string[] {
+    try {
+      return Object.keys(localStorage).filter(name => name.startsWith(ASIDE_KEY)).sort();
+    } catch {
+      return [];
+    }
+  }
+
+  private readAside(names: string[]): Item[] {
+    return names.flatMap(name => JSON.parse(localStorage.getItem(name) ?? '[]') as Item[]);
+  }
+
+  // Puts what was put aside behind what is in the database, without the items that are there already.
+  private async restoreAside(db: IDBDatabase): Promise<void> {
+    const names = this.asideNames();
+    if (!names.length) return;
+    try {
+      const tx = db.transaction([this.ARRAY_STORE], 'readwrite');
+      const store = tx.objectStore(this.ARRAY_STORE);
+      tx.oncomplete = () => names.forEach(name => localStorage.removeItem(name));
+      const stored = new Set((await this.promisifyRequest<Item[]>(store.getAll())).map(({ uid }) => uid));
+      this.readAside(names).filter(({ uid }) => !stored.has(uid)).forEach(({ arrayKey, uid, data }) => store.add({ arrayKey, uid, data }));
+    } catch (error) {
+      InnerLog.e('restoreAside error', error);
+    }
+  }
 
   /**
    * Wraps IndexedDB request into a Promise
@@ -83,7 +150,10 @@ class BrowserStorage implements IStorage {
     if (!this.initPromise) {
       this.initPromise = (async () => {
         try {
-          this.db = await this.openDatabase();
+          const db = await this.openDatabase();
+          // Asked for before anything this page saves, so the rows stay behind the token or login they were saved after.
+          this.restoreAside(db);
+          this.db = db;
         } catch (error) {
           InnerLog.e('Failed to initialize IndexedDB', error);
           this.initFailed = true;
@@ -139,31 +209,33 @@ class BrowserStorage implements IStorage {
     }
   }
 
-  async pushArrayObj(key: string, value: object | object[]): Promise<void> {
+  async pushArrayObj(key: string, value: object | object[], leaving = false): Promise<void> {
+    // The browser reports the requests of a page that left as failed, and those with keepalive arrive all the same.
+    if (this.left && !leaving) return;
     try {
+      const items: Item[] = [value].flat().map(data => ({ arrayKey: key, uid: `${this.pageId}.${this.count++}`, data }));
+      if (leaving && this.putAside(items)) return;
+
       const db = await this.ensureDB();
       if (!db) return;
 
-      const items = Array.isArray(value) ? value : [value];
-
       // Sanitize items to ensure they can be cloned by IndexedDB
       // JSON.parse(JSON.stringify()) removes functions, symbols, and other non-cloneable properties
-      const sanitizedItems = JSON.parse(JSON.stringify(items));
+      const sanitizedItems = JSON.parse(JSON.stringify(items)) as Item[];
 
       const tx = db.transaction([this.ARRAY_STORE], 'readwrite');
       const store = tx.objectStore(this.ARRAY_STORE);
 
       // Add all items without awaiting to keep transaction alive
       for (const item of sanitizedItems) {
-        store.add({
-          arrayKey: key,
-          data: item
-        });
+        store.add(item);
       }
 
       // Fire-and-forget: don't wait for transaction to complete
       // Log errors if they occur
       tx.onerror = () => InnerLog.e('pushArrayObj transaction error', tx.error);
+      this.unfinished.set(tx, sanitizedItems);
+      tx.oncomplete = tx.onabort = () => { this.unfinished.delete(tx); };
     } catch (error) {
       InnerLog.e('pushArrayObj error', error);
     }
@@ -172,7 +244,15 @@ class BrowserStorage implements IStorage {
   async popAllArrayObj(key: string): Promise<object[]> {
     try {
       const db = await this.ensureDB();
-      if (!db) return [];
+      if (!db) {
+        const names = this.asideNames();
+        const items = this.readAside(names);
+        names.forEach(name => localStorage.removeItem(name));
+        return items.map(({ data }) => data);
+      }
+      // The page may not live to send them.
+      if (this.left) return [];
+      this.restoreAside(db);
 
       // Get and delete all items in a single transaction to avoid race conditions
       const tx = db.transaction([this.ARRAY_STORE], 'readwrite');
@@ -180,19 +260,21 @@ class BrowserStorage implements IStorage {
       const index = store.index('arrayKey');
 
       // Get all items
-      const items = await this.promisifyRequest(index.getAll(key));
-      const objects = items.map((item: any) => item.data);
+      const items = await this.promisifyRequest<Item[]>(index.getAll(key));
+      if (this.left) return [];
 
       // Delete all items by their primary key (id)
       // Don't await individual deletes to keep transaction alive
       for (const item of items) {
-        store.delete(item.id);
+        store.delete(item.id!);
       }
 
       // Wait for transaction to complete
+      this.unfinished.set(tx, items);
       await this.waitForTx(tx);
 
-      return objects;
+      // Not there any more when the page left meanwhile, and put them aside.
+      return this.unfinished.delete(tx) ? items.map(({ data }) => data) : [];
     } catch (error) {
       InnerLog.e('popAllArrayObj error', error);
       return [];

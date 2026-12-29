@@ -195,6 +195,7 @@ class SessionManager {
       storage: this.storage,
       eventManager: this.eventManager,
       getToken: () => this.token,
+      getTabToken: () => this.tabSession?.token,
       getLoginObj: () => this.loginObj,
       getUser: () => this.user,
       isPaused: () => this.dropsLogs(),
