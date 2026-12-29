@@ -4,6 +4,7 @@ export { default as Log } from './log';
 // Interfaces
 export type {
   IStorage,
+  ITabStorage,
   IPlatform,
   IEventManager,
   IExceptionHandler,

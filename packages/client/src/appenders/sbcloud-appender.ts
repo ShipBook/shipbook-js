@@ -39,8 +39,6 @@ interface SessionData {
 }
 
 const SESSION_DATA = 'session_data';
-// Emitted when a login starts: what is captured from here on belongs to a new session.
-export const LOGIN_STARTED = 'io.shipbook.ShipBookSDK.loginStarted';
 // Emitted when a login or a token refresh ends, with a token or without one.
 export const TOKEN_REQUEST_ENDED = 'io.shipbook.ShipBookSDK.tokenRequestEnded';
 // A browser refuses a keepalive request once the bodies still out pass 64 KiB.
@@ -63,6 +61,8 @@ export interface SBCloudAppenderDeps {
   isBlocked: () => boolean;
   awaitsToken: () => boolean;
   isEventClosed: (type: string) => boolean;
+  countEvent: (limit: number) => boolean;
+  onStore: () => void;
   sendRequest: (url: string, body: string, method: string, keepalive: boolean) => Promise<Response>;
 }
 
@@ -82,7 +82,6 @@ export default class SBCloudAppender implements BaseAppender {
   private eventTimer?: ReturnType<typeof setTimeout>;
   private savingEvent?: Promise<void>;
   private hasLog = false;
-  private sessionEvents = 0;
   private failures = 0;
   private keepaliveBytesOut = 0;
   private removed = false;
@@ -115,11 +114,9 @@ export default class SBCloudAppender implements BaseAppender {
     SBCloudAppender.started = true;
 
     this.changeUser = this.changeUser.bind(this);
-    this.loginStarted = this.loginStarted.bind(this);
     this.connected = this.connected.bind(this);
     this.saveWaitingForToken = this.saveWaitingForToken.bind(this);
     eventEmitter.addListener(USER_CHANGE, this.changeUser);
-    eventEmitter.addListener(LOGIN_STARTED, this.loginStarted);
     eventEmitter.addListener(CONNECTED, this.connected);
     eventEmitter.addListener(TOKEN_REQUEST_ENDED, this.saveWaitingForToken);
   }
@@ -132,7 +129,6 @@ export default class SBCloudAppender implements BaseAppender {
       this.unsubscribeBackground = undefined;
     }
     eventEmitter.removeListener(USER_CHANGE, this.changeUser);
-    eventEmitter.removeListener(LOGIN_STARTED, this.loginStarted);
     eventEmitter.removeListener(CONNECTED, this.connected);
     eventEmitter.removeListener(TOKEN_REQUEST_ENDED, this.saveWaitingForToken);
     // The configuration a login brings can replace this appender before it hears that the token came.
@@ -154,10 +150,6 @@ export default class SBCloudAppender implements BaseAppender {
       this.saveToStorage(user);
       this.createTimer();
     }
-  }
-
-  private loginStarted(): void {
-    this.sessionEvents = 0;
   }
 
   private async connected(): Promise<void> {
@@ -222,8 +214,7 @@ export default class SBCloudAppender implements BaseAppender {
   }
 
   private async pushEvent(event: BaseEvent): Promise<void> {
-    if (this.sessionEvents >= this.maxSessionEvents) return;
-    this.sessionEvents++;
+    if (!this.deps.countEvent(this.maxSessionEvents)) return;
     // Not through the flush queue, which waits for a log of the flush severity.
     this.savingEvent = this.saveToStorage([event]);
     await this.savingEvent;
@@ -444,6 +435,7 @@ export default class SBCloudAppender implements BaseAppender {
       }
     }
 
+    this.deps.onStore();
     await this.deps.storage.pushArrayObj(SESSION_DATA, [...storageData, ...rows]);
   }
 

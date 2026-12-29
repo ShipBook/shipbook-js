@@ -32,4 +32,11 @@ export default class BaseLog {
     this.time = new Date();
     this.orderId = ++BaseLog.count;
   }
+
+  /**
+   * Number the next rows after `orderId`, which an earlier run of the same session reached
+   */
+  static continueFrom(orderId: number): void {
+    BaseLog.count = Math.max(BaseLog.count, orderId);
+  }
 }

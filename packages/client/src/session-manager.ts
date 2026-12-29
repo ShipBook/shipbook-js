@@ -8,8 +8,10 @@ import {
   HttpMethod,
   appenderFactory,
   Exception,
+  BaseLog,
   AppEvent,
   PathEvent,
+  PathChange,
   LogType,
   CORE_VERSION,
   SESSION_LINK_HEADER,
@@ -22,13 +24,14 @@ import type {
   BaseEvent,
   ConfigResponse,
   IStorage,
+  ITabStorage,
   IPlatform,
   IEventManager,
   IExceptionHandler
 } from '@shipbook/core';
 import { Login } from './models';
 import type { LoginOptions, LoginResponse, RefreshTokenResponse } from './models';
-import { SBCloudAppender, LOGIN_STARTED, TOKEN_REQUEST_ENDED } from './appenders';
+import { SBCloudAppender, TOKEN_REQUEST_ENDED } from './appenders';
 import { CLIENT_VERSION } from './generated';
 
 const defaultConfig: ConfigResponse = {
@@ -73,6 +76,22 @@ interface Pause {
   until: number;
 }
 
+// What a page load needs to go on with the session of the page before it.
+interface TabSession {
+  appId: string;
+  appKey: string;
+  appVersion?: string;
+  appBuild?: string;
+  sdkVersion: string;
+  token: string;
+  sessionLink?: string;
+  sessionUrl: string;
+  config: ConfigResponse;
+  orderId: number;
+  events: number;
+  path?: string;
+}
+
 class SessionManager {
   token?: string;
   sessionLink?: string;
@@ -93,9 +112,18 @@ class SessionManager {
   // False from a start with no saved config that names events, until the login brings one: events wait for it.
   private eventsDecided = true;
   private waitingEvents: BaseEvent[] = [];
+  private sessionEvents = 0;
+  private path?: string;
+
+  private tabSession?: TabSession;
+  // True while the session is one an earlier page logged in, whose token this page has not proved.
+  private continued = false;
+  private pathOfPageBefore?: string;
+  private tabUnsubscribes: (() => void)[] = [];
 
   // Platform adapters
   private storage!: IStorage;
+  private tabStorage?: ITabStorage;
   private platform!: IPlatform;
   private eventManager!: IEventManager;
   private exceptionHandler!: IExceptionHandler;
@@ -116,12 +144,14 @@ class SessionManager {
    */
   init(options: {
     storage: IStorage;
+    tabStorage?: ITabStorage;
     platform: IPlatform;
     eventManager: IEventManager;
     exceptionHandler: IExceptionHandler;
     platformVersion?: string;
   }): void {
     this.storage = options.storage;
+    this.tabStorage = options.tabStorage;
     this.platform = options.platform;
     this.eventManager = options.eventManager;
     this.exceptionHandler = options.exceptionHandler;
@@ -137,6 +167,13 @@ class SessionManager {
     this.config = defaultConfig;
     this.eventsDecided = true;
     this.waitingEvents = [];
+    this.tabSession = undefined;
+    this.continued = false;
+    this.tabUnsubscribes.forEach(unsubscribe => unsubscribe());
+    this.tabUnsubscribes = this.tabStorage ? [
+      this.eventManager.onBackground(() => this.saveTabSession()),
+      this.eventManager.onForeground(() => this.takeUpTabSession())
+    ] : [];
 
     const sdkHeader = `${this.platform.platformName}/${options.platformVersion ?? CLIENT_VERSION}`;
     connectionClient.setDeps({
@@ -164,8 +201,20 @@ class SessionManager {
       isBlocked: () => this.isBlocked(),
       awaitsToken: () => this.isInLoginRequest || this.isRefreshing,
       isEventClosed: type => this.isEventClosed(type),
-      sendRequest: (url, body, method, keepalive) =>
-        connectionClient.request(url, body, method as HttpMethod, keepalive)
+      countEvent: limit => {
+        if (this.sessionEvents >= limit) return false;
+        this.sessionEvents++;
+        return true;
+      },
+      onStore: () => this.saveTabSession(),
+      sendRequest: async (url, body, method, keepalive) => {
+        const { token } = this;
+        const resp = await connectionClient.request(url, body, method as HttpMethod, keepalive);
+        const isRefused = resp.status === 401 && !this.isRefreshing && (!this.token || this.token === token);
+        // The renewal did not help either. A page load always logged in, so a token kept from an earlier one ends here.
+        if (this.continued && isRefused) this.innerLogin();
+        return resp;
+      }
     });
     appenderFactory.register('SBCloudAppender', SBCloudAppender);
 
@@ -187,7 +236,12 @@ class SessionManager {
     this.loginDue = false;
     this.eventsDecided = false;
     this.waitingEvents = [];
-    this.loginObj = new Login(appId, appKey, this.platform, this.storage, this.sdkVersion, options);
+    const loginObj = new Login(appId, appKey, this.platform, this.storage, this.sdkVersion, options);
+    this.loginObj = loginObj;
+    const tabSession = this.readTabSession();
+    // Before anything is awaited, so what the app captures meanwhile is numbered after the page before.
+    if (tabSession) BaseLog.continueFrom(tabSession.orderId);
+    else this.dropTabSession();
     // The saved config, read below, decides whether to watch: until then the page's history is not touched.
     this.removePathChange();
 
@@ -207,6 +261,19 @@ class SessionManager {
       InnerLog.w(`paused until ${new Date(this.pause.until).toISOString()} (from an earlier run); nothing will be sent`);
     }
     if (pause && !paused) await this.storage.removeItem(PAUSE_KEY);
+
+    if (tabSession && !this.isBlocked()) {
+      // The device id, which is otherwise read for the login request.
+      await loginObj.getObj();
+      // Unless a logout or a start with another app came meanwhile.
+      if (this._loginObj === loginObj) {
+        this.continueTabSession(tabSession);
+        // Registered before the start, a user goes with the login request, and there is none.
+        if (this.user) eventEmitter.emit(USER_CHANGE);
+        eventEmitter.emit(CONNECTED);
+        return tabSession.sessionUrl;
+      }
+    }
 
     let config: ConfigResponse | undefined;
     try {
@@ -233,7 +300,8 @@ class SessionManager {
     this.loginDue = false;
     this.token = undefined;
     this.sessionLink = undefined;
-    eventEmitter.emit(LOGIN_STARTED);
+    this.sessionEvents = 0;
+    this.dropTabSession();
 
     try {
       const loginObj = await this.loginObj.getObj();
@@ -247,6 +315,7 @@ class SessionManager {
         // Not before the token is set: a row saved in between would be stored with the login.
         this.isInLoginRequest = false;
 
+        this.startTabSession(json);
         this.takeConfig(json.config);
         eventEmitter.emit(CONNECTED);
 
@@ -304,6 +373,7 @@ class SessionManager {
       };
       this.token = undefined;
       this.sessionLink = undefined;
+      this.dropTabSession();
       this.loginDue = true;
       this.storage.setObj(PAUSE_KEY, this.pause);
       InnerLog.w(`paused until ${new Date(this.pause.until).toISOString()}: the server answered ${resp.status} with ${PAUSE_HEADER} ${pauseSeconds}`);
@@ -328,6 +398,70 @@ class SessionManager {
     this.eventsDecided = true;
     this.readConfig(config ?? { ...this.config, events: undefined });
     if (config) this.storage.setObj('config', config);
+    this.saveTabSession();
+  }
+
+  private startTabSession({ token, sessionLink, sessionUrl }: LoginResponse): void {
+    if (!this.tabStorage) return;
+    const { appId, appKey, appVersion, appBuild, sdkVersion } = this._loginObj!;
+    this.tabSession = {
+      appId, appKey, appVersion, appBuild, sdkVersion, token, sessionLink, sessionUrl,
+      config: this.config, orderId: BaseLog.count, events: this.sessionEvents
+    };
+  }
+
+  // Called with every row that is stored, so the next page never repeats an order id, also after a crash.
+  private saveTabSession(): void {
+    if (!this.tabSession) return;
+    this.tabSession = {
+      ...this.tabSession,
+      config: this.config,
+      orderId: BaseLog.count,
+      events: this.sessionEvents,
+      path: this.path
+    };
+    this.tabStorage!.set(this.tabSession);
+  }
+
+  private dropTabSession(): void {
+    this.tabSession = undefined;
+    this.continued = false;
+    this.tabStorage?.remove();
+  }
+
+  // Undefined for another app, and for another version of the app or the SDK: a session on the server has one.
+  private readTabSession(): TabSession | undefined {
+    const session = this.tabStorage?.get<TabSession>();
+    const login = this._loginObj!;
+    if (!session || session.appId !== login.appId || session.appKey !== login.appKey || session.sdkVersion !== login.sdkVersion
+      || session.appVersion !== login.appVersion || session.appBuild !== login.appBuild) return undefined;
+    // With Off nothing is sent, so no renewal would ever bring another config: each page load asks for one, as before.
+    return session.config.appenders.some(({ type }) => type === 'SBCloudAppender') ? session : undefined;
+  }
+
+  private continueTabSession(session: TabSession): void {
+    this.tabSession = session;
+    this.continued = true;
+    this.token = session.token;
+    this.sessionLink = session.sessionLink;
+    this.sessionEvents = session.events;
+    BaseLog.continueFrom(session.orderId);
+    this.eventsDecided = true;
+    this.pathOfPageBefore = session.path;
+    this.readConfig(session.config);
+    this.pathOfPageBefore = undefined;
+  }
+
+  // Back and forward can bring a page back as it was left, while the pages after it went on with the session.
+  private takeUpTabSession(): void {
+    if (!this.tabSession) return;
+    const session = this.readTabSession();
+    if (!session || (session.orderId <= BaseLog.count && session.token === this.tabSession.token)) return;
+    const { path } = this;
+    this.continueTabSession(session);
+    if (this.pathUnsubscribe && path && session.path && path !== session.path) {
+      this.captureEvent(new PathEvent(PathChange.Pop, path, session.path));
+    }
   }
 
   private readConfig(config: ConfigResponse): void {
@@ -388,6 +522,7 @@ class SessionManager {
     if (this.appStateUnsubscribe) return;
 
     this.appStateUnsubscribe = this.eventManager.onStateChange?.((state) => {
+      if (state === 'active') this.takeUpTabSession();
       const orientation = this.eventManager.getOrientation?.() ?? 'unknown';
       this.captureEvent(new AppEvent('change', state, orientation));
     });
@@ -406,18 +541,22 @@ class SessionManager {
     if (this.pathUnsubscribe) return;
 
     this.pathUnsubscribe = this.eventManager.onPathChange?.((event, path, from) => {
-      this.captureEvent(new PathEvent(event, path, from));
+      this.path = path;
+      this.captureEvent(new PathEvent(event, path, from ?? this.pathOfPageBefore));
+      this.saveTabSession();
     });
   }
 
   private removePathChange(): void {
     this.pathUnsubscribe?.();
     this.pathUnsubscribe = undefined;
+    this.path = undefined;
   }
 
   logout(): void {
     this.token = undefined;
     this.user = undefined;
+    this.dropTabSession();
     if (this.appId && this.appKey) {
       this.loginObj = new Login(this.appId, this.appKey, this.platform, this.storage, this.sdkVersion);
     }
@@ -466,7 +605,10 @@ class SessionManager {
         const json = await resp.json() as RefreshTokenResponse;
         this.token = json.token;
         // After a logout or a start with another app the answer is about a session that is over.
-        if (this.loginObj === loginObj) this.takeConfig(json.config);
+        if (this.loginObj === loginObj) {
+          if (this.tabSession) this.tabSession.token = json.token;
+          this.takeConfig(json.config);
+        }
         return true;
       } else {
         InnerLog.e('Failed to refresh token: HTTP error', resp.status);
