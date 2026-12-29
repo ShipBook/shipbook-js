@@ -4,6 +4,7 @@ import {
   HttpMethod,
   InnerLog,
   Exception,
+  BaseLog,
   CORE_VERSION,
   APP_ID_HEADER,
   SDK_HEADER,
@@ -11,7 +12,7 @@ import {
   SESSION_LINK_HEADER,
   PathChange
 } from '@shipbook/core';
-import type { AppState, BaseAppender, BaseLog, IStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse, Message } from '@shipbook/core';
+import type { AppState, BaseAppender, IStorage, ITabStorage, IPlatform, IEventManager, IExceptionHandler, ConfigResponse, Message } from '@shipbook/core';
 import sessionManager from '../src/session-manager';
 import Shipbook from '../src/shipbook';
 import { CLIENT_VERSION } from '../src/generated';
@@ -43,6 +44,7 @@ class MemoryStorage implements IStorage {
 
 const platform: IPlatform = { os: 'test', osVersion: '1', platformName: 'browser', language: 'en-US' };
 const backgroundCallbacks = new Set<() => void>();
+const foregroundCallbacks = new Set<() => void>();
 const stateCallbacks = new Set<(state: AppState) => void>();
 const pathCallbacks = new Set<(event: PathChange, path: string, from?: string) => void>();
 let currentPath = '/';
@@ -51,7 +53,10 @@ const eventManager: IEventManager = {
     backgroundCallbacks.add(callback);
     return () => { backgroundCallbacks.delete(callback); };
   },
-  onForeground: () => () => {},
+  onForeground: callback => {
+    foregroundCallbacks.add(callback);
+    return () => { foregroundCallbacks.delete(callback); };
+  },
   onStateChange: callback => {
     stateCallbacks.add(callback);
     return () => { stateCallbacks.delete(callback); };
@@ -1789,6 +1794,366 @@ describe('SDK control plane', () => {
 
         expect(await storage.arraySize('session_data')).toBe(5002);
         expect(storedMessages()[0]).toBe('kept');
+      });
+    });
+  });
+
+  describe('a session that lives as long as its tab', () => {
+    type Row = { orderId: number; type: string; message?: string; event?: string; path?: string; from?: string };
+    const openConfig: ConfigResponse = { ...cloudConfig, events: { pathEvent: true, screenEvent: true } };
+    const expired = () => new Response(JSON.stringify({ name: 'TokenExpired' }), { status: 401 });
+    let tab: { value?: string };
+    let logins: number;
+    let config: ConfigResponse;
+
+    const tabStorage = (): ITabStorage => {
+      const kept = tab;
+      return {
+        get: <T>() => kept.value ? JSON.parse(kept.value) as T : undefined,
+        set: value => { kept.value = JSON.stringify(value); },
+        remove: () => { kept.value = undefined; }
+      };
+    };
+    // Each login gets a token of its own, as from the server.
+    const server = async (url: Parameters<typeof fetch>[0]) => {
+      if (isUpload(url)) return new Response('');
+      if (String(url).endsWith('auth/refreshSdkToken')) return new Response(JSON.stringify({ token: 'renewed', config }));
+      logins++;
+      return new Response(JSON.stringify({ token: `token${logins}`, sessionUrl: `url${logins}`, sessionLink: `link${logins}`, config }));
+    };
+    // What a page load does to the SDK: everything in memory starts over, the storages stay.
+    const load = (path = '/', adapters: { tabStorage?: ITabStorage } = { tabStorage: tabStorage() }) => {
+      logManager.config({ appenders: [], loggers: [] });
+      currentPath = path;
+      BaseLog.count = 0;
+      sessionManager.user = undefined;
+      sessionManager.token = undefined;
+      sessionManager.sessionLink = undefined;
+      sessionManager.loginObj = undefined;
+      Shipbook.init({ storage, ...adapters, platform, eventManager, exceptionHandler, platformVersion: '1.2.3' });
+    };
+    const startPage = async (path = '/', options?: { appVersion: string }) => {
+      load(path);
+      const url = await Shipbook.start('app1', 'key1', options);
+      await settle();
+      return url;
+    };
+    const write = async (message: string) => {
+      Shipbook.getLogger('test').e(message);
+      await settle();
+      await flush();
+    };
+    const sent = () => uploads().flatMap(init => JSON.parse(init.body as string) as { token?: string; login?: object; user?: { userId: string }; logs: Row[] }[]);
+    const rowsOf = (token: string) => sent().filter(session => session.token === token).flatMap(({ logs }) => logs);
+    const pathsOf = (token: string) => rowsOf(token).filter(({ type }) => type === 'pathEvent').map(({ event, path, from }) => [event, path, from]);
+
+    beforeEach(() => {
+      tab = {};
+      logins = 0;
+      config = openConfig;
+      fetchSpy.mockImplementation(server);
+    });
+
+    afterEach(() => {
+      currentPath = '/';
+      load('/', {});
+    });
+
+    test('the second page logs in no more, its rows follow in the same session, and its first path row says where it came from', async () => {
+      expect(await startPage('/')).toBe('url1');
+      await write('on the first page');
+      const last = BaseLog.count;
+      expect(await startPage('/orders')).toBe('url1');
+      expect(Shipbook.getSessionHeaders()).toEqual({ [SESSION_LINK_HEADER]: 'link1' });
+      expect(Shipbook.getUUID()).toBe(await storage.getItem('uuid'));
+      await write('on the second page');
+
+      expect(logins).toBe(1);
+      expect(sent().every(({ token, login }) => token === 'token1' && !login)).toBe(true);
+      expect(pathsOf('token1')).toEqual([['load', '/', undefined], ['load', '/orders', '/']]);
+      const orderIds = rowsOf('token1').map(({ orderId }) => orderId);
+      expect(new Set(orderIds).size).toBe(orderIds.length);
+      expect(rowsOf('token1').find(({ message }) => message === 'on the second page')!.orderId).toBeGreaterThan(last);
+    });
+
+    test('a reload is a load row from the path itself, and a config that opens the type later starts with no path before it', async () => {
+      await startPage('/orders');
+      await startPage('/orders');
+      config = { ...openConfig, events: {} };
+      await sessionManager.refreshToken();
+      config = openConfig;
+      await sessionManager.refreshToken();
+      await flush();
+
+      expect(sent().flatMap(({ logs }) => logs).filter(({ type }) => type === 'pathEvent').map(({ event, path, from }) => [event, path, from])).toEqual([
+        ['load', '/orders', undefined], ['load', '/orders', '/orders'], ['load', '/orders', undefined]
+      ]);
+    });
+
+    test('a page that ends with no event leaves the order id of its last stored row', async () => {
+      await startPage();
+      Shipbook.getLogger('test').e('last');
+      await settle();
+      const last = BaseLog.count;
+      await startPage();
+      await flush();
+
+      const orderIds = rowsOf('token1').map(({ orderId }) => orderId);
+      expect(orderIds).toContain(last);
+      expect(new Set(orderIds).size).toBe(orderIds.length);
+    });
+
+    test('what the page before left in storage goes up at the start, with nothing written', async () => {
+      config = { ...openConfig, events: {} };
+      await startPage();
+      Shipbook.getLogger('test').e('left');
+      await settle();
+      expect(uploads()).toHaveLength(0);
+      await startPage();
+
+      expect(rowsOf('token1').map(({ message }) => message)).toEqual(['left']);
+    });
+
+    test('rows written before the start has read its storage are numbered after the page before', async () => {
+      await startPage();
+      await write('on the first page');
+      const last = BaseLog.count;
+      load();
+      const started = Shipbook.start('app1', 'key1');
+      Shipbook.screen('early');
+      await started;
+      await settle();
+      await flush();
+
+      expect(rowsOf('token1').find(({ type }) => type === 'screenEvent')!.orderId).toBe(last + 1);
+    });
+
+    test('the limit of events counts through the pages, and a new session counts from the start', async () => {
+      config = { ...openConfig, events: { screenEvent: true }, appenders: [{ ...cloudConfig.appenders[0], config: { flushSeverity: 'Verbose', maxSessionEvents: 3 } }] };
+      const screens = async (count: number) => {
+        for (let i = 0; i < count; i++) Shipbook.screen('screen');
+        await settle();
+        await flush();
+      };
+      await startPage();
+      await screens(2);
+      await startPage();
+      await screens(2);
+      expect(rowsOf('token1')).toHaveLength(3);
+
+      Shipbook.logout();
+      await settle();
+      await screens(4);
+      expect(rowsOf('token2')).toHaveLength(3);
+    });
+
+    test.each<[string, () => Promise<unknown>]>([
+      ['an empty store', async () => { tab = {}; return startPage(); }],
+      ['another app id', async () => { load(); return Shipbook.start('app2', 'key1'); }],
+      ['another app key', async () => { load(); return Shipbook.start('app1', 'key2'); }],
+      ['another version of the app', () => startPage('/', { appVersion: '2' })],
+      ['no store, as in React Native', async () => { load('/', {}); return Shipbook.start('app1', 'key1'); }]
+    ])('a start with %s logs in, and its first path row has no path before it', async (_name, start) => {
+      await startPage('/orders');
+      await flush();
+
+      expect(await start()).toBe('url2');
+      await settle();
+      await flush();
+      expect(logins).toBe(2);
+      expect(pathsOf('token2')).toEqual([['load', '/', undefined]]);
+    });
+
+    test('a start with no store reads and keeps nothing of a tab', async () => {
+      load('/', {});
+      await Shipbook.start('app1', 'key1');
+      await write('row');
+
+      expect(sessionManager['tabSession']).toBeUndefined();
+      expect(tab.value).toBeUndefined();
+      expect(foregroundCallbacks.size).toBe(0);
+    });
+
+    test('the session a logout starts takes the place of the one before it, also while it cannot log in yet', async () => {
+      await startPage();
+      Shipbook.logout();
+      await settle();
+      expect(await startPage()).toBe('url2');
+
+      fetchSpy.mockImplementationOnce(async () => rejected(429));
+      await write('refused');
+      Shipbook.logout();
+      await settle();
+      expect(await startPage()).toBe('url3');
+    });
+
+    describe('a user', () => {
+      test.each<[string, () => Promise<unknown>]>([
+        ['before the start', async () => { load(); Shipbook.registerUser('user1'); await Shipbook.start('app1', 'key1'); }],
+        ['while the start reads its storage', async () => { load(); const started = Shipbook.start('app1', 'key1'); Shipbook.registerUser('user1'); await started; }],
+        ['after the start', async () => { await startPage(); Shipbook.registerUser('user1'); }]
+      ])('registered %s reaches the server in a continued session', async (_name, startWithUser) => {
+        await startPage();
+        await startWithUser();
+        await settle();
+        await flush();
+
+        expect(logins).toBe(1);
+        expect(sent().filter(({ user }) => user).map(({ token, user }) => [token, user!.userId])).toEqual([['token1', 'user1']]);
+      });
+    });
+
+    describe('a token the server no longer takes', () => {
+      test('that expired is renewed, and the page after it goes on with the new one', async () => {
+        await startPage();
+        await startPage();
+        fetchSpy.mockImplementationOnce(async () => expired());
+        await write('row');
+        expect(logins).toBe(1);
+
+        await startPage();
+        await write('on the third page');
+        expect(logins).toBe(1);
+        expect(rowsOf('renewed').map(({ message }) => message)).toContain('on the third page');
+      });
+
+      test.each<[string, (url: Parameters<typeof fetch>[0]) => Response]>([
+        ['expired and is not renewed', url => isUpload(url) ? expired() : rejected(500)],
+        ['expired and whose renewal gets no answer', url => { if (isUpload(url)) return expired(); throw new TypeError('Failed to fetch'); }],
+        ['is refused for another reason', () => new Response(JSON.stringify({ name: 'AuthError' }), { status: 401 })]
+      ])('that %s ends in a new login, the refused rows are sent again, and the page after it goes on with the new session', async (_name, refuse) => {
+        await startPage();
+        await flush();
+        await startPage();
+        await settle();
+        fetchSpy.mockImplementation(async url => String(url).endsWith('auth/loginSdk') || logins > 1 ? server(url) : refuse(url));
+        await write('refused at first');
+        await settle();
+        await flush();
+
+        expect(logins).toBe(2);
+        expect(sessionManager.token).toBe('token2');
+        expect(rowsOf('token1').filter(({ message }) => message === 'refused at first')).toHaveLength(2);
+        expect(await startPage()).toBe('url2');
+      });
+
+      test('starts no second login when it is of the login this page made', async () => {
+        await startPage();
+        fetchSpy.mockImplementationOnce(async () => new Response(JSON.stringify({ name: 'AuthError' }), { status: 401 }));
+        await write('row');
+
+        expect(logins).toBe(1);
+      });
+    });
+
+    describe('with a pause, a back-off or an Off config', () => {
+      test('a pause ends the session: a page loaded during it sends nothing, and one after it logs in', async () => {
+        await startPage();
+        fetchSpy.mockImplementationOnce(async () => rejected(403, { [PAUSE_HEADER]: '60' }));
+        await write('refused');
+        fetchSpy.mockClear();
+        expect(await startPage()).toBeUndefined();
+        await write('while paused');
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        now += 60 * 1000;
+        expect(await startPage()).toBe('url2');
+      });
+
+      test('a pause of another tab holds a page back, and the login that is due after it runs', async () => {
+        await startPage();
+        await flush();
+        await storage.setObj('pause', { appId: 'app1', sdkVersion, until: now + 60 * 1000 });
+        fetchSpy.mockClear();
+        expect(await startPage()).toBeUndefined();
+        await write('while paused');
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        now += 60 * 1000;
+        await write('after the pause');
+        await flush();
+        expect(logins).toBe(2);
+        expect(rowsOf('token2').map(({ message }) => message)).toContain('after the pause');
+      });
+
+      test('a back-off keeps the session for the next page', async () => {
+        await startPage();
+        fetchSpy.mockImplementationOnce(async () => rejected(503));
+        await write('kept');
+        expect(await startPage()).toBe('url1');
+        await flush();
+
+        expect(logins).toBe(1);
+        expect(rowsOf('token1').filter(({ message }) => message === 'kept')).toHaveLength(2);
+      });
+
+      test.each([['at the login', true], ['at a renewal', false]])('Off that came %s does not last as long as the tab: the next page asks again', async (_name, atLogin) => {
+        const off = { appenders: [], loggers: [], events: {} };
+        if (atLogin) config = off;
+        await startPage();
+        config = off;
+        if (!atLogin) await sessionManager.refreshToken();
+
+        config = openConfig;
+        expect(await startPage()).toBe('url2');
+      });
+    });
+
+    describe('a page that back or forward brings back as it was left', () => {
+      const show = async () => {
+        stateCallbacks.forEach(callback => callback('active'));
+        foregroundCallbacks.forEach(callback => callback());
+        await settle();
+      };
+      // The later page ran in this same memory, so its state is put back to what the page left had.
+      const leaveFor = async (path: string, onPage: () => Promise<void>) => {
+        backgroundCallbacks.forEach(callback => callback());
+        const { count } = BaseLog;
+        const { token } = sessionManager;
+        const session = sessionManager['tabSession']!;
+        await startPage(path);
+        await onPage();
+        const last = BaseLog.count;
+        BaseLog.count = count;
+        sessionManager.token = token;
+        sessionManager['tabSession'] = session;
+        sessionManager['path'] = '/';
+        return last;
+      };
+
+      test('goes on after the rows of the page in between, with a path row that says it came back', async () => {
+        config = { ...openConfig, events: { ...openConfig.events, appEvent: true } };
+        await startPage('/');
+        const last = await leaveFor('/orders', () => write('in between'));
+        await show();
+        await write('back');
+
+        const after = rowsOf('token1').filter(({ orderId }) => orderId > last);
+        expect(after.map(({ type }) => type).sort()).toEqual(['appEvent', 'message', 'pathEvent']);
+        expect(pathsOf('token1').at(-1)).toEqual(['pop', '/', '/orders']);
+        const orderIds = rowsOf('token1').map(({ orderId }) => orderId);
+        expect(new Set(orderIds).size).toBe(orderIds.length);
+        expect(logins).toBe(1);
+      });
+
+      test('takes the token the page in between renewed', async () => {
+        await startPage('/');
+        await leaveFor('/orders', async () => { await sessionManager.refreshToken(); });
+        await show();
+
+        expect(sessionManager.token).toBe('renewed');
+      });
+
+      test('a tab that was only hidden and shown changes nothing', async () => {
+        await startPage('/');
+        await flush();
+        const { count } = BaseLog;
+        backgroundCallbacks.forEach(callback => callback());
+        await show();
+        await flush();
+
+        expect(BaseLog.count).toBe(count);
+        expect(pathsOf('token1')).toEqual([['load', '/', undefined]]);
       });
     });
   });

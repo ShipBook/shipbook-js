@@ -1,10 +1,11 @@
 import { Shipbook } from '@shipbook/client';
-import { storage, platform, eventManager, exceptionHandler } from './adapters';
+import { storage, tabStorage, platform, eventManager, exceptionHandler } from './adapters';
 import { PLATFORM_VERSION } from './generated/version';
 
 // Configure Shipbook with Browser adapters
 Shipbook.init({
   storage,
+  tabStorage,
   platform,
   eventManager,
   exceptionHandler,
