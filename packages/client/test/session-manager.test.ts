@@ -973,6 +973,8 @@ describe('SDK control plane', () => {
       expect(storedTypes()).toEqual(['login', 'message', 'message']);
       expect(storedMessages()).toEqual(['while the login is out', 'after the login failed']);
 
+      // The next page starts at another time, which is what tells its login from this one.
+      await new Promise(resolve => setTimeout(resolve, 5));
       logManager.config({ appenders: [], loggers: [] });
       Shipbook.init({ storage, platform, eventManager, exceptionHandler, platformVersion: '1.2.3' });
       expect(await Shipbook.start('app1', 'key1')).toBe(SESSION_URL);
@@ -983,19 +985,26 @@ describe('SDK control plane', () => {
       ]);
     });
 
-    test('a tab hidden while the login is out saves what waits for the token, with its login', async () => {
+    test('a tab hidden while the login is out saves what waits for the token with its login, and it still goes up in the one session of the page', async () => {
       const { started } = await startHeld();
-      Shipbook.getLogger('test').e('while the login is out');
+      const log = Shipbook.getLogger('test');
+      log.e('while the login is out');
       await settle();
       expect(storedTypes()).toEqual([]);
 
       backgroundCallbacks.forEach(callback => callback());
       await settle();
       expect(storedTypes()).toEqual(['login', 'message']);
+      log.e('after the tab was hidden');
 
       answerToken(loginOk());
       await started;
       await settle();
+      await flush();
+
+      expect(uploadedSessions().every(({ token, login }) => token === 'token' && !login)).toBe(true);
+      expect(uploadedMessages()).toEqual(['while the login is out', 'after the tab was hidden']);
+      expect(await storage.arraySize('session_data')).toBe(0);
     });
 
     test("a log waits through a login whose configuration replaces the cloud appender", async () => {

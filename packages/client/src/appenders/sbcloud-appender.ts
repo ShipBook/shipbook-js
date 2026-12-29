@@ -249,6 +249,7 @@ export default class SBCloudAppender implements BaseAppender {
 
     const token = this.deps.getToken();
     if (!token) return;
+    const loginTime = this.deps.getLoginObj()?.time.getTime();
     if (this.deps.isBlocked()) {
       // What a failed upload left in storage is tried again once the server takes requests.
       if (this.failures) this.createTimer();
@@ -259,7 +260,12 @@ export default class SBCloudAppender implements BaseAppender {
       // Before the read, so what is saved during it starts a batch of its own and keeps its session.
       this.hasLog = false;
       const saved = await this.deps.storage.popAllArrayObj(SESSION_DATA) as StorageData[];
-      let rows = saved.filter(row => !this.isEvent(row) || !this.deps.isEventClosed(row.type));
+      let rows = saved
+        .filter(row => !this.isEvent(row) || !this.deps.isEventClosed(row.type))
+        // A login makes a session each time it is uploaded, and this one has its session by now: the token's.
+        .map(row => row.type === DataType.Login && new Date((row.data as Login).time).getTime() === loginTime
+          ? { type: DataType.Token, data: { token } }
+          : row);
 
       if (leaving) {
         // Its upload has to fit a keepalive request: the newest rows go, the older ones wait in storage.
@@ -274,7 +280,7 @@ export default class SBCloudAppender implements BaseAppender {
           cut--;
         }
         const marker = rows.slice(0, cut).reverse().find(isMarker);
-        // A login makes a session each time it is uploaded, so its rows are never split.
+        // An upload of a login makes a session, so its rows are never split.
         if (marker?.type === DataType.Login) {
           while (cut < rows.length && !isMarker(rows[cut])) cut++;
         }
