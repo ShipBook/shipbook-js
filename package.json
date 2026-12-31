@@ -21,6 +21,7 @@
     "start:node:background": "npm run start:background -w @shipbook/example-node",
     "start:react-native": "cd examples/react-native-app && npm start",
     "test": "npm run test --workspaces --if-present",
+    "lint": "eslint packages",
     "clean": "npm run clean --workspaces --if-present"
   },
   "repository": {
@@ -41,9 +42,12 @@
     "url": "https://github.com/ShipBook/shipbook-js/issues"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/jest": "^29.5.0",
+    "eslint": "^10.16.0",
     "jest": "^29.5.0",
     "ts-jest": "^29.1.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "typescript-eslint": "^8.74.0"
   }
 }
